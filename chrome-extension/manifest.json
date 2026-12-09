@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "LinkedIn PHP & Laravel Post Radar",
+  "version": "2.1.0",
+  "description": "Local 4-city LinkedIn hashtag scanner (Ahmedabad, Surat, Gandhinagar, Vadodara) with 1-by-1 Gemini summary & Netlify sync.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://www.linkedin.com/*",
+    "https://media.licdn.com/*",
+    "https://generativelanguage.googleapis.com/*",
+    "https://neel002b-php-laravel-radar.netlify.app/*",
+    "http://localhost:3456/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "LinkedIn 4-City PHP/Laravel Post Radar"
+  }
+}

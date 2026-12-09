@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LinkedIn 4-City Post Radar</title>
+    <style>
+      body {
+        width: 390px;
+        margin: 0;
+        font-family: Inter, system-ui, -apple-system, sans-serif;
+        background: #f8fafc;
+        color: #0f172a;
+      }
+      .header {
+        background: #0f172a;
+        color: #fff;
+        padding: 12px 14px;
+      }
+      .header h1 {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 700;
+      }
+      .header p {
+        margin: 3px 0 0;
+        font-size: 11px;
+        color: #94a3b8;
+      }
+      .wrap {
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .card {
+        background: #fff;
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+        padding: 10px;
+      }
+      .label {
+        font-size: 10px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: #64748b;
+        margin-bottom: 6px;
+      }
+      .btn {
+        width: 100%;
+        border: 0;
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .btn-primary {
+        background: #4f46e5;
+        color: #fff;
+      }
+      .btn-primary:hover {
+        background: #4338ca;
+      }
+      .btn-emerald {
+        background: #059669;
+        color: #fff;
+      }
+      .btn-dark {
+        background: #0f172a;
+        color: #fff;
+      }
+      .btn-outline {
+        background: #fff;
+        color: #334155;
+        border: 1px solid #cbd5e1;
+      }
+      .btn:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+      .city-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 6px;
+        margin-top: 6px;
+      }
+      .row {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+      }
+      input,
+      select {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 7px 8px;
+        border-radius: 8px;
+        border: 1px solid #cbd5e1;
+        font-size: 11px;
+        background: #fff;
+      }
+      .stats {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        font-size: 11px;
+      }
+      .pill {
+        background: #f1f5f9;
+        color: #334155;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-weight: 600;
+      }
+      .status {
+        margin-top: 7px;
+        font-size: 11px;
+        line-height: 1.4;
+        color: #334155;
+      }
+      .status.ok {
+        color: #047857;
+        font-weight: 600;
+      }
+      .status.err {
+        color: #b91c1c;
+        font-weight: 600;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <h1>LinkedIn 4-City Post Radar (Local)</h1>
+      <p>#SuratJobs · #AhmedabadJobs · #GandhinagarJobs · #VadodaraJobs · #GujaratJobs · #Hiring</p>
+    </div>
+
+    <div class="wrap">
+      <div class="card">
+        <div class="label">1. Auto-Scan Cities Sequentially (Past Week)</div>
+        <button id="scanAllBtn" class="btn btn-primary">
+          Auto-Scan All 4 Cities (Ahm → Surat → Gnd → Vad)
+        </button>
+        <div class="city-grid">
+          <button class="btn btn-outline city-btn" data-city="ahmedabad">Ahmedabad</button>
+          <button class="btn btn-outline city-btn" data-city="surat">Surat</button>
+          <button class="btn btn-outline city-btn" data-city="gandhinagar">Gandhinagar</button>
+          <button class="btn btn-outline city-btn" data-city="vadodara">Vadodara</button>
+        </div>
+        <button id="scanCurrentBtn" class="btn btn-outline" style="margin-top: 6px">
+          Scan Current Open LinkedIn Tab Only
+        </button>
+        <div id="scanStatus" class="status">Ready. Sign into LinkedIn in Chrome first.</div>
+      </div>
+
+      <div class="card">
+        <div class="label">2. Local Storage &amp; Gemini Summary (1-by-1)</div>
+        <div class="stats" id="localStats">
+          <span class="pill">Queued: 0</span>
+          <span class="pill">Done Cards: 0</span>
+        </div>
+        <div class="row" style="margin-top: 8px">
+          <input id="apiKeyInput" type="password" placeholder="Paste Gemini API key (saved locally)" />
+          <button id="saveKeyBtn" class="btn btn-outline" style="width: auto; padding: 7px 10px">
+            Save
+          </button>
+        </div>
+        <div class="row" style="margin-top: 8px">
+          <button id="summarizeBtn" class="btn btn-emerald">Summarize 1-by-1</button>
+          <button id="openDashboardBtn" class="btn btn-dark">View Local Cards</button>
+          <button id="clearDataBtn" class="btn btn-outline" style="width: auto; padding: 8px 10px; color: #b91c1c">
+            Clear
+          </button>
+        </div>
+        <div id="aiStatus" class="status"></div>
+      </div>
+
+      <div class="card">
+        <div class="label">3. Push Summarized Cards to Netlify (Optional)</div>
+        <div class="row">
+          <select id="syncTarget">
+            <option value="https://neel002b-php-laravel-radar.netlify.app">
+              Netlify Cloud (Phone + PC)
+            </option>
+            <option value="http://localhost:3456">Localhost (localhost:3456)</option>
+          </select>
+          <button id="syncBtn" class="btn btn-outline" style="width: auto; white-space: nowrap">
+            Sync Cards
+          </button>
+        </div>
+        <div id="syncStatus" class="status"></div>
+      </div>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

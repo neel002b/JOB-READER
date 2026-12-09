@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Local LinkedIn Post Cards — Extension Viewer</title>
+    <style>
+      body {
+        margin: 0;
+        font-family: Inter, system-ui, -apple-system, sans-serif;
+        background: #f8fafc;
+        color: #0f172a;
+      }
+      header {
+        background: #fff;
+        border-bottom: 1px solid #e2e8f0;
+        padding: 14px 24px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      h1 {
+        margin: 0;
+        font-size: 16px;
+        font-weight: 800;
+      }
+      .sub {
+        font-size: 12px;
+        color: #64748b;
+        margin-top: 2px;
+      }
+      .toolbar {
+        max-width: 1120px;
+        margin: 16px auto 0;
+        padding: 0 20px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+      }
+      input[type='text'] {
+        flex: 1;
+        min-width: 220px;
+        padding: 8px 12px;
+        border-radius: 10px;
+        border: 1px solid #cbd5e1;
+        font-size: 12px;
+      }
+      .pill-btn {
+        border: 1px solid #cbd5e1;
+        background: #fff;
+        color: #334155;
+        border-radius: 8px;
+        padding: 6px 12px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .pill-btn.active {
+        background: #0f172a;
+        color: #fff;
+        border-color: #0f172a;
+      }
+      .action-btn {
+        border: 0;
+        background: #4f46e5;
+        color: #fff;
+        border-radius: 8px;
+        padding: 8px 14px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .grid {
+        max-width: 1120px;
+        margin: 16px auto 40px;
+        padding: 0 20px;
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+        gap: 14px;
+      }
+      .card {
+        background: #fff;
+        border: 1px solid #e2e8f0;
+        border-radius: 14px;
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .meta {
+        font-size: 11px;
+        color: #64748b;
+        font-weight: 600;
+      }
+      .title {
+        font-size: 15px;
+        font-weight: 700;
+        color: #0f172a;
+        margin: 4px 0;
+        text-decoration: none;
+        display: block;
+      }
+      .title:hover {
+        color: #4f46e5;
+        text-decoration: underline;
+      }
+      .tags {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+      }
+      .tag {
+        font-size: 10px;
+        font-weight: 600;
+        padding: 2px 7px;
+        border-radius: 6px;
+        background: #eef2ff;
+        color: #4338ca;
+      }
+      .tag.city {
+        background: #f1f5f9;
+        color: #334155;
+      }
+      .summary {
+        font-size: 12px;
+        line-height: 1.5;
+        color: #334155;
+        white-space: pre-line;
+      }
+      .footer {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        border-top: 1px solid #f1f5f9;
+        padding-top: 10px;
+        gap: 8px;
+      }
+      .link-btn {
+        text-decoration: none;
+        background: #0f172a;
+        color: #fff;
+        padding: 6px 10px;
+        border-radius: 8px;
+        font-size: 11px;
+        font-weight: 600;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>Local LinkedIn Post Cards (Chrome Storage)</h1>
+        <div class="sub" id="summaryBar">Loading local cards...</div>
+      </div>
+      <div style="display: flex; gap: 8px; align-items: center">
+        <button id="summarizeMoreBtn" class="pill-btn">Summarize Pending</button>
+        <button id="syncNetlifyBtn" class="action-btn">Sync Cards → Netlify (for Phone)</button>
+        <button id="clearAllBtn" class="pill-btn" style="color: #b91c1c">Clear Local</button>
+      </div>
+    </header>
+
+    <div class="toolbar">
+      <input id="searchInput" type="text" placeholder="Search role, company, email, skill..." />
+      <button class="pill-btn city-pill active" data-city="All">All Cities</button>
+      <button class="pill-btn city-pill" data-city="Ahmedabad">Ahmedabad</button>
+      <button class="pill-btn city-pill" data-city="Surat">Surat</button>
+      <button class="pill-btn city-pill" data-city="Gandhinagar">Gandhinagar</button>
+      <button class="pill-btn city-pill" data-city="Vadodara">Vadodara</button>
+      <button class="pill-btn city-pill" data-city="Gujarat">Gujarat</button>
+      <button class="pill-btn city-pill" data-city="Remote">Remote</button>
+      <button id="expFilterBtn" class="pill-btn" title="Filter 2 to 4 years experience">2–4 yrs Exp</button>
+      <button id="toggleAppliedBtn" class="pill-btn active" title="Hide jobs you already marked Applied">
+        Hide Applied: ON
+      </button>
+    </div>
+
+    <div class="toolbar" style="margin-top: 10px; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 10px 14px;">
+      <input
+        id="aiPromptInput"
+        type="text"
+        value="Best 2 to 4 PHP/Laravel jobs for 2-4 years experience (Gujarat or Remote)"
+        placeholder="Ask AI to pick 2-4 best jobs (e.g. Surat Laravel, 2-4 yrs, Remote AI)..."
+      />
+      <select id="aiPickCount" style="padding: 8px 10px; border-radius: 10px; border: 1px solid #cbd5e1; font-size: 12px; font-weight: 600;">
+        <option value="2">Top 2 Jobs</option>
+        <option value="3">Top 3 Jobs</option>
+        <option value="4" selected>Top 2–4 Jobs</option>
+      </select>
+      <button id="aiFilterBtn" class="action-btn" style="background: #059669;">✨ AI Find 2–4 Jobs</button>
+      <button id="aiResetBtn" class="pill-btn" style="display: none;">Show All</button>
+      <div id="aiFilterStatus" class="sub" style="width: 100%; margin-top: 2px;"></div>
+    </div>
+
+    <div class="grid" id="cardsGrid"></div>
+    <script src="dashboard.js"></script>
+  </body>
+</html>
