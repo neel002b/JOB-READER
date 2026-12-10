@@ -237,7 +237,6 @@ function buildPreliminaryCard(post, cityHint) {
     status: 'new',
     isHiring: true,
     aiSummarized: false,
-    syncedToNetlify: false,
   };
 }
 
@@ -807,7 +806,6 @@ async function runLocalGeminiQueue() {
           postedAt: item.createdAt,
           isHiring: parsed.isHiring !== false,
           aiSummarized: true,
-          syncedToNetlify: false,
         };
 
         const latest = await getStore(['localQueue', 'localCards']);
@@ -851,40 +849,6 @@ async function runLocalGeminiQueue() {
   } finally {
     summarizeRunning = false;
   }
-}
-
-async function syncCardsToNetlify(baseUrl) {
-  const { localCards = [], appliedKeys = [] } = await getStore(['localCards', 'appliedKeys']);
-  const appliedSet = new Set(appliedKeys);
-  const cardsToSync = localCards.filter(
-    (c) => c.status !== 'Applied' && !appliedSet.has(c.id) && !appliedSet.has(c.dedupKey)
-  );
-  if (!cardsToSync.length) return { ok: false, error: 'No unapplied local cards to sync yet.' };
-
-  const res = await fetch(`${baseUrl}/api/posts/import-cards`, {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ cards: cardsToSync }),
-  });
-
-  if (res.status === 401) {
-    return { ok: false, needsLogin: true, status: 401 };
-  }
-
-  const text = await res.text();
-  let data = {};
-  try {
-    data = JSON.parse(text);
-  } catch {
-    return { ok: false, needsLogin: text.includes('Login Redirect'), status: res.status };
-  }
-
-  if (!res.ok) return { ok: false, error: data.error || `HTTP ${res.status}` };
-
-  const updated = localCards.map((c) => ({ ...c, syncedToNetlify: true }));
-  await setStore({ localCards: updated });
-  return { ok: true, addedCount: data.addedCount || 0, totalPosts: data.totalPosts || 0 };
 }
 
 function scoreCardLocally(card, promptText = '') {
@@ -1091,12 +1055,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg?.type === 'START_LOCAL_SUMMARIZE') {
     runLocalGeminiQueue()
-      .then((r) => sendResponse(r))
-      .catch((e) => sendResponse({ ok: false, error: e.message }));
-    return true;
-  }
-  if (msg?.type === 'SYNC_TO_NETLIFY') {
-    syncCardsToNetlify(msg.baseUrl)
       .then((r) => sendResponse(r))
       .catch((e) => sendResponse({ ok: false, error: e.message }));
     return true;

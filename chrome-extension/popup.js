@@ -8,9 +8,6 @@ const summarizeBtn = document.getElementById('summarizeBtn');
 const openDashboardBtn = document.getElementById('openDashboardBtn');
 const clearDataBtn = document.getElementById('clearDataBtn');
 const aiStatus = document.getElementById('aiStatus');
-const syncTarget = document.getElementById('syncTarget');
-const syncBtn = document.getElementById('syncBtn');
-const syncStatus = document.getElementById('syncStatus');
 
 async function refreshStats() {
   const {
@@ -138,24 +135,5 @@ clearDataBtn.addEventListener('click', () => {
       scanStatus.className = 'status ok';
     }
     refreshStats();
-  });
-});
-
-syncBtn.addEventListener('click', () => {
-  const baseUrl = syncTarget.value;
-  syncStatus.textContent = 'Syncing summarized cards to Netlify...';
-  syncStatus.className = 'status';
-  chrome.runtime.sendMessage({ type: 'SYNC_TO_NETLIFY', baseUrl }, (res) => {
-    if (res?.needsLogin) {
-      syncStatus.textContent = 'Sign into your Netlify app in Chrome first, then click Sync Cards.';
-      syncStatus.className = 'status err';
-      chrome.tabs.create({ url: `${baseUrl}/?tab=posts` });
-    } else if (!res?.ok) {
-      syncStatus.textContent = res?.error || 'Sync failed.';
-      syncStatus.className = 'status err';
-    } else {
-      syncStatus.textContent = `Synced ${res.addedCount} new card(s) to Netlify (${res.totalPosts} total)!`;
-      syncStatus.className = 'status ok';
-    }
   });
 });

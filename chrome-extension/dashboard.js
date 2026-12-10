@@ -1,7 +1,6 @@
 const cardsGrid = document.getElementById('cardsGrid');
 const summaryBar = document.getElementById('summaryBar');
 const searchInput = document.getElementById('searchInput');
-const syncNetlifyBtn = document.getElementById('syncNetlifyBtn');
 const summarizeMoreBtn = document.getElementById('summarizeMoreBtn');
 const clearAllBtn = document.getElementById('clearAllBtn');
 const expFilterBtn = document.getElementById('expFilterBtn');
@@ -164,7 +163,7 @@ async function render() {
           }
         </div>
         <div class="footer">
-          <span class="meta">${isCardApplied(c, appliedSet) ? 'Applied (hidden on next scan)' : c.syncedToNetlify ? 'Synced to Netlify' : 'Local only'}</span>
+          <span class="meta">${isCardApplied(c, appliedSet) ? 'Applied (hidden on next scan)' : 'Saved locally'}</span>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button class="pill-btn del-btn" data-id="${escapeHtml(c.id)}" style="padding:4px 8px">Delete</button>
             ${
@@ -418,24 +417,6 @@ aiResetBtn.addEventListener('click', () => {
 
 summarizeMoreBtn.addEventListener('click', () => {
   chrome.runtime.sendMessage({ type: 'START_LOCAL_SUMMARIZE' }, () => render());
-});
-
-syncNetlifyBtn.addEventListener('click', () => {
-  syncNetlifyBtn.textContent = 'Syncing...';
-  chrome.runtime.sendMessage(
-    { type: 'SYNC_TO_NETLIFY', baseUrl: 'https://neel002b-php-laravel-radar.netlify.app' },
-    (res) => {
-      syncNetlifyBtn.textContent = res?.ok
-        ? `Synced ${res.addedCount} New!`
-        : res?.needsLogin
-          ? 'Sign Into Netlify First'
-          : 'Sync Failed';
-      if (res?.needsLogin) {
-        chrome.tabs.create({ url: 'https://neel002b-php-laravel-radar.netlify.app/?tab=posts' });
-      }
-      render();
-    }
-  );
 });
 
 clearAllBtn.addEventListener('click', async () => {
