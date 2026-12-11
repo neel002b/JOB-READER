@@ -141,10 +141,12 @@ export function evaluatePostMatch(flatText = '', hasImage = false, profile = nul
   }
 
   const avoid = Array.isArray(profile?.avoidKeywords) ? profile.avoidKeywords : [];
+  const firstLine = clean.split(/\r?\n/)[0].slice(0, 160);
+  const IGNORED_LANG_RX = /^(?:python|java|\.net)$/i;
   for (const kw of avoid) {
     const term = String(kw || '').trim();
-    if (!term) continue;
-    if (new RegExp(`\\b${escapeRegex(term)}\\b`, 'i').test(clean) && !/\bexperienced\b/i.test(clean)) {
+    if (!term || IGNORED_LANG_RX.test(term)) continue;
+    if (new RegExp(`\\b${escapeRegex(term)}\\b`, 'i').test(firstLine) && !/\bexperienced\b/i.test(firstLine)) {
       return { matched: false, reasonKey: 'avoidKeyword', reason: `Skipped (avoid: ${term})` };
     }
   }
@@ -417,6 +419,25 @@ export function resetStuckProcessingItems(queue = []) {
     return q;
   });
   return { nextQueue, changed };
+}
+
+export function applyQueueItemRetry(item, errorMsg = 'Gemini error', maxRetries = 3) {
+  const nextCount = (Number(item?.retryCount) || 0) + 1;
+  if (nextCount < maxRetries) {
+    return {
+      ...item,
+      status: 'pending',
+      retryCount: nextCount,
+      error: `${errorMsg} (retry ${nextCount}/${maxRetries})`,
+    };
+  }
+  return {
+    ...item,
+    status: 'failed',
+    retryCount: nextCount,
+    imageBase64: '',
+    error: errorMsg,
+  };
 }
 
 export function extractContactInfo(rawBody = '', externalLinks = [], author = '', authorUrl = '') {

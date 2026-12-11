@@ -142,6 +142,13 @@
           placeholder="Paste your resume text here, then click Build Profile..."
         ></textarea>
         <div class="row" style="margin-top: 6px">
+          <input id="profilePhoneInput" type="text" placeholder="Phone (e.g. +91 98...)" />
+          <input id="profileNoticeInput" type="text" placeholder="Notice (e.g. 15 days)" />
+          <button id="saveContactBtn" class="btn btn-outline" style="width: auto; padding: 7px 10px">
+            Save
+          </button>
+        </div>
+        <div class="row" style="margin-top: 6px">
           <button id="buildProfileBtn" class="btn btn-primary">Build Profile with Gemini</button>
         </div>
         <div id="profileStatus" class="status">Checking saved profile...</div>
@@ -149,11 +156,21 @@
 
       <div class="card">
         <div class="row" style="justify-content: space-between; margin-bottom: 6px">
-          <span class="label" style="margin: 0">2. Auto-Scan (Past Week)</span>
+          <span class="label" style="margin: 0">2. Auto-Scan</span>
           <span class="pill" id="dailyUsagePill">Today: 0/25</span>
+        </div>
+        <div class="row" style="margin-bottom: 6px">
+          <span style="font-size: 11px; color: #475569; white-space: nowrap">Time window:</span>
+          <select id="datePostedSelect" style="flex: 1">
+            <option value="past-24h" selected>Past 24h</option>
+            <option value="past-week">Past week</option>
+          </select>
         </div>
         <button id="scanAllBtn" class="btn btn-primary">
           Auto-Scan Profile Cities &amp; Remote
+        </button>
+        <button id="deepScanBtn" class="btn btn-outline" style="margin-top: 6px">
+          Deep Scan (Past week)
         </button>
         <div class="city-grid" id="cityButtonsGrid">
           <button class="btn btn-outline city-btn" data-city="ahmedabad">Ahmedabad</button>
@@ -164,6 +181,16 @@
         <button id="scanCurrentBtn" class="btn btn-outline" style="margin-top: 6px">
           Scan Current Open LinkedIn Tab Only
         </button>
+        <div class="row" style="margin-top: 6px">
+          <label style="display: flex; align-items: center; gap: 5px; font-size: 11px; color: #334155; cursor: pointer">
+            <input id="autoScanToggle" type="checkbox" style="width: auto" />
+            Auto-scan schedule:
+          </label>
+          <select id="autoScanInterval" style="width: auto; flex: 1">
+            <option value="480">3x / day (every 8h)</option>
+            <option value="360">4x / day (every 6h)</option>
+          </select>
+        </div>
         <div class="row" style="margin-top: 6px">
           <span style="font-size: 11px; color: #475569; white-space: nowrap">Daily query cap:</span>
           <input id="dailyCapInput" type="number" min="1" max="100" value="25" style="width: 70px" />
@@ -188,6 +215,9 @@
         </div>
         <div class="row" style="margin-top: 8px">
           <button id="summarizeBtn" class="btn btn-emerald">Summarize Queue</button>
+          <button id="retryFailedBtn" class="btn btn-outline" style="width: auto; padding: 8px 10px">
+            Retry Failed
+          </button>
           <button id="openDashboardBtn" class="btn btn-dark">View Local Cards</button>
           <button id="clearDataBtn" class="btn btn-outline" style="width: auto; padding: 8px 10px; color: #b91c1c">
             Clear

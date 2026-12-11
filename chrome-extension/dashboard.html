@@ -181,12 +181,22 @@
         <option value="unspecified">Unspecified Exp Only</option>
       </select>
       <select id="sortSelect" style="padding: 6px 10px; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 12px; font-weight: 600;">
-        <option value="match" selected>Sort: Match Score</option>
+        <option value="newest_match" selected>Sort: Newest, then Match</option>
+        <option value="match">Sort: Match Score</option>
         <option value="fetched">Sort: Latest Fetched</option>
         <option value="posted">Sort: Latest Posted</option>
       </select>
-      <button id="toggleAppliedBtn" class="pill-btn active" title="Hide jobs you already marked Applied">
-        Hide Applied: ON
+      <select id="statusFilterSelect" style="padding: 6px 10px; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 12px; font-weight: 600;">
+        <option value="active" selected>Status: Active</option>
+        <option value="follow-up">Follow-up Only</option>
+        <option value="applied">Applied Only</option>
+        <option value="skipped">Skipped Only</option>
+      </select>
+      <button id="only24hBtn" class="pill-btn" title="Show only posts from the last 24 hours">
+        Only last 24h: OFF
+      </button>
+      <button id="toggleAppliedBtn" class="pill-btn active" title="Hide jobs you already marked Applied or Skipped">
+        Hide Applied/Skipped: ON
       </button>
     </div>
 

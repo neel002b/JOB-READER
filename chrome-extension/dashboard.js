@@ -1,6 +1,10 @@
 import {
   JOB_SEEKER_RX,
+  buildApplyEmailDraft,
+  buildGmailComposeUrl,
   buildJobDedupeKeys,
+  buildLinkedInDmTemplate,
+  buildMailtoUrl,
   buildProfilePromptContext,
   cardMatchesExpRange,
   scoreCardLocally,
@@ -16,6 +20,8 @@ const importBackupInput = document.getElementById('importBackupInput');
 const clearAllBtn = document.getElementById('clearAllBtn');
 const expFilterSelect = document.getElementById('expFilterSelect');
 const sortSelect = document.getElementById('sortSelect');
+const statusFilterSelect = document.getElementById('statusFilterSelect');
+const only24hBtn = document.getElementById('only24hBtn');
 const toggleAppliedBtn = document.getElementById('toggleAppliedBtn');
 const aiPromptInput = document.getElementById('aiPromptInput');
 const aiPickCount = document.getElementById('aiPickCount');
@@ -28,7 +34,9 @@ const GEMINI_ENDPOINT =
 
 let activeCity = 'All';
 let hideApplied = true;
+let onlyLast24h = false;
 let aiPicksMap = null; // Map<cardId, { score, reason, rank }>
+const aiDraftsMap = new Map(); // Optional per-card AI-improved apply draft (only created on click)
 
 function hasUnspecifiedExperience(card) {
   return (
@@ -76,11 +84,41 @@ function getCardContentKeys(card) {
 function isCardApplied(card, appliedSet) {
   return (
     card.status === 'Applied' ||
+    card.status === 'applied' ||
     appliedSet.has(card.id) ||
     (card.dedupKey && appliedSet.has(card.dedupKey)) ||
     (card.fingerprint && appliedSet.has(card.fingerprint)) ||
     getCardContentKeys(card).some((k) => appliedSet.has(k))
   );
+}
+
+function isCardSkipped(card, skippedSet) {
+  return (
+    card.status === 'skipped' ||
+    skippedSet.has(card.id) ||
+    (card.dedupKey && skippedSet.has(card.dedupKey)) ||
+    (card.fingerprint && skippedSet.has(card.fingerprint)) ||
+    getCardContentKeys(card).some((k) => skippedSet.has(k))
+  );
+}
+
+function getCardTimestampMs(card) {
+  return Date.parse(card.postedAt || card.fetchedAt || 0) || 0;
+}
+
+function formatAgeBadge(card) {
+  if (card.postedAge) return `${card.postedAge} ago`.replace(/ago\s+ago/i, 'ago');
+  const ms = getCardTimestampMs(card);
+  if (!ms) return '';
+  const diffH = Math.max(0, Math.round((Date.now() - ms) / 3600000));
+  if (diffH < 1) return 'Just now';
+  if (diffH < 24) return `${diffH}h ago`;
+  return `${Math.round(diffH / 24)}d ago`;
+}
+
+function isFreshUnder6h(card) {
+  const ms = getCardTimestampMs(card);
+  return ms > 0 && Date.now() - ms <= 6 * 3600 * 1000;
 }
 
 function escapeHtml(str = '') {
@@ -106,26 +144,53 @@ function getEffectiveMatchScore(card, profile) {
 }
 
 async function render() {
-  const { localCards = [], localQueue = [], appliedKeys = [], profile = null } =
-    await chrome.storage.local.get(['localCards', 'localQueue', 'appliedKeys', 'profile']);
+  const {
+    localCards = [],
+    localQueue = [],
+    appliedKeys = [],
+    skippedKeys = [],
+    profile = null,
+  } = await chrome.storage.local.get([
+    'localCards',
+    'localQueue',
+    'appliedKeys',
+    'skippedKeys',
+    'profile',
+  ]);
   const appliedSet = new Set(appliedKeys);
+  const skippedSet = new Set(skippedKeys);
   const appliedCount = localCards.filter((c) => isCardApplied(c, appliedSet)).length;
-  toggleAppliedBtn.textContent = `Hide Applied: ${hideApplied ? 'ON' : 'OFF'} (${appliedCount})`;
+  const skippedCount = localCards.filter((c) => isCardSkipped(c, skippedSet)).length;
+  toggleAppliedBtn.textContent = `Hide Applied/Skipped: ${hideApplied ? 'ON' : 'OFF'} (${appliedCount + skippedCount})`;
 
   const pending = localQueue.filter((q) => q.status === 'pending').length;
   const profileLabel = profile?.name ? `${profile.name} (${profile.totalYearsExp ?? 2.5} yrs)` : 'Default profile';
-  summaryBar.textContent = `${localCards.length} card(s) · ${pending} pending · ${appliedCount} applied · ${profileLabel}`;
+  summaryBar.textContent = `${localCards.length} card(s) · ${pending} pending · ${appliedCount} applied · ${skippedCount} skipped · ${profileLabel}`;
 
   const q = searchInput.value.trim().toLowerCase();
   const expMode = expFilterSelect.value;
+  const statusFilter = statusFilterSelect.value;
+  const cutoff24hMs = Date.now() - 24 * 3600 * 1000;
+
   let visible = localCards.filter((c) => {
     if (isJobSeekerCard(c)) return false;
-    if (hideApplied && isCardApplied(c, appliedSet)) return false;
+    const applied = isCardApplied(c, appliedSet);
+    const skipped = isCardSkipped(c, skippedSet);
+    if (statusFilter === 'active') {
+      if (hideApplied && (applied || skipped)) return false;
+    } else if (statusFilter === 'follow-up') {
+      if (c.status !== 'follow-up') return false;
+    } else if (statusFilter === 'applied') {
+      if (!applied) return false;
+    } else if (statusFilter === 'skipped') {
+      if (!skipped) return false;
+    }
+    if (onlyLast24h && getCardTimestampMs(c) < cutoff24hMs) return false;
     if (aiPicksMap && !aiPicksMap.has(c.id)) return false;
     if (activeCity !== 'All' && c.city !== activeCity) return false;
     if (!matchesExpFilter(c, expMode)) return false;
     if (q) {
-      const hay = `${c.title} ${c.company} ${c.city} ${c.summary} ${c.extractedText} ${(
+      const hay = `${c.title} ${c.company} ${c.author || ''} ${c.city} ${c.summary} ${c.extractedText} ${(
         c.requiredSkills ||
         c.skills ||
         []
@@ -146,11 +211,17 @@ async function render() {
         return (Date.parse(b.fetchedAt || b.postedAt || 0) || 0) - (Date.parse(a.fetchedAt || a.postedAt || 0) || 0);
       }
       if (sortMode === 'posted') {
-        return (Date.parse(b.postedAt || b.fetchedAt || 0) || 0) - (Date.parse(a.postedAt || a.fetchedAt || 0) || 0);
+        return getCardTimestampMs(b) - getCardTimestampMs(a);
       }
-      const scoreDiff = getEffectiveMatchScore(b, profile) - getEffectiveMatchScore(a, profile);
-      if (scoreDiff !== 0) return scoreDiff;
-      return (Date.parse(b.fetchedAt || b.postedAt || 0) || 0) - (Date.parse(a.fetchedAt || a.postedAt || 0) || 0);
+      if (sortMode === 'match') {
+        const scoreDiff = getEffectiveMatchScore(b, profile) - getEffectiveMatchScore(a, profile);
+        if (scoreDiff !== 0) return scoreDiff;
+        return getCardTimestampMs(b) - getCardTimestampMs(a);
+      }
+      // Default: newest first, then matchScore
+      const timeDiff = getCardTimestampMs(b) - getCardTimestampMs(a);
+      if (timeDiff !== 0) return timeDiff;
+      return getEffectiveMatchScore(b, profile) - getEffectiveMatchScore(a, profile);
     });
   }
 
@@ -172,28 +243,85 @@ async function render() {
     .map((c) => {
       const postHref = c.postUrl || c.applyUrl || 'https://www.linkedin.com';
       const direct = isDirectPost(c);
-      const hasExternalApply = Boolean(c.applyUrl && c.applyUrl !== c.postUrl);
+      const externalApplyUrl =
+        c.contact?.formsLinks?.[0] ||
+        c.contact?.applyLinks?.[0] ||
+        (c.applyUrl && c.applyUrl !== c.postUrl && !String(c.applyUrl).startsWith('mailto:') ? c.applyUrl : '');
       const aiPick = aiPicksMap?.get(c.id);
       const score = getEffectiveMatchScore(c, profile);
       const expText = c.experience || 'Unspecified Exp';
+      const fresh6h = isFreshUnder6h(c);
+      const ageLabel = formatAgeBadge(c);
+      const emails = c.contact?.emails?.length ? c.contact.emails : c.emails || [];
+      const phones = c.contact?.phones?.length ? c.contact.phones : c.phones || [];
+      const waList = c.contact?.whatsapp || [];
+      const authorLabel = c.contact?.authorName || c.author || c.company || 'Hiring Team';
+      const authorUrl = c.contact?.authorUrl || c.authorUrl || '';
+      const aiDraft = aiDraftsMap.get(c.id) || null;
+      const emailDraft = aiDraft
+        ? { to: emails[0] || '', subject: aiDraft.subject, body: aiDraft.body }
+        : buildApplyEmailDraft(c, profile);
+      const gmailHref = buildGmailComposeUrl(c, profile, emailDraft);
+      const mailtoHref = buildMailtoUrl(c, profile, emailDraft);
+
+      const cardStyle = aiPick
+        ? 'border-color:#10b981;box-shadow:0 0 0 1px #10b981'
+        : fresh6h
+          ? 'border-color:#f59e0b;background:linear-gradient(180deg,#fffbeb 0%,#ffffff 120px)'
+          : '';
+
+      const contactChips = [
+        ...emails.slice(0, 2).map((e) => `<span class="tag" style="background:#ecfeff;color:#0e7490">✉ ${escapeHtml(e)}</span>`),
+        ...phones.slice(0, 2).map((p) => {
+          const digits = p.replace(/[^\d]/g, '');
+          const waNum = digits.length === 10 ? `91${digits}` : digits;
+          return `<a class="tag" style="background:#f0fdf4;color:#15803d;text-decoration:none" href="https://wa.me/${escapeHtml(waNum)}" target="_blank" rel="noreferrer">📱 ${escapeHtml(p)}</a>`;
+        }),
+        ...waList
+          .filter((w) => /^https?:\/\//i.test(w))
+          .slice(0, 1)
+          .map((w) => `<a class="tag" style="background:#f0fdf4;color:#15803d;text-decoration:none" href="${escapeHtml(w)}" target="_blank" rel="noreferrer">💬 WhatsApp</a>`),
+        externalApplyUrl
+          ? `<a class="tag" style="background:#eef2ff;color:#4338ca;text-decoration:none" href="${escapeHtml(externalApplyUrl)}" target="_blank" rel="noreferrer">🔗 Form/Link</a>`
+          : '',
+        c.contact?.dmRequested ? `<span class="tag" style="background:#faf5ff;color:#7e22ce">DM HR</span>` : '',
+        c.contact?.commentEmailRequested ? `<span class="tag" style="background:#fff7ed;color:#c2410c">Comment Email</span>` : '',
+      ]
+        .filter(Boolean)
+        .join('');
 
       return `
-      <div class="card" style="${aiPick ? 'border-color:#10b981;box-shadow:0 0 0 1px #10b981' : ''}">
+      <div class="card" style="${cardStyle}">
         <div>
           ${
             aiPick
               ? `<div class="tags" style="margin-bottom:6px"><span class="tag" style="background:#dcfce7;color:#166534">#${aiPick.rank} AI Pick · ${aiPick.score}% — ${escapeHtml(aiPick.reason)}</span></div>`
               : ''
           }
-          <div class="meta">${escapeHtml(c.company)} · ${escapeHtml(c.location)}${c.postedAge ? ` · ${escapeHtml(c.postedAge)}` : ''} · ${escapeHtml(expText)}</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px">
+            <div class="meta" style="margin:0">
+              ${
+                authorUrl
+                  ? `<a href="${escapeHtml(authorUrl)}" target="_blank" rel="noreferrer" style="color:#1d4ed8;font-weight:700;text-decoration:none">${escapeHtml(authorLabel)} ↗</a>`
+                  : `<strong>${escapeHtml(authorLabel)}</strong>`
+              }
+              ${ageLabel ? ` · <strong>${escapeHtml(ageLabel)}</strong>` : ''}
+            </div>
+            <div style="display:flex;gap:4px;align-items:center">
+              ${fresh6h ? '<span class="tag" style="background:#fef3c7;color:#92400e">🔥 Fresh &lt;6h</span>' : ''}
+              <span class="tag" style="background:#dbeafe;color:#1e40af">Match ${score}%</span>
+            </div>
+          </div>
+          ${contactChips ? `<div class="tags" style="margin-bottom:6px">${contactChips}</div>` : ''}
+          <div class="meta">${escapeHtml(c.company)} · ${escapeHtml(c.location)} · ${escapeHtml(expText)}</div>
           <a class="title" href="${escapeHtml(postHref)}" target="_blank" rel="noreferrer">${escapeHtml(c.title)}</a>
           <div class="tags" style="margin-bottom:8px">
-            <span class="tag" style="background:#dbeafe;color:#1e40af">Match ${score}%</span>
             <span class="tag city">${escapeHtml(c.city)}</span>
             ${c.workMode && c.workMode !== 'Unspecified' ? `<span class="tag">${escapeHtml(c.workMode)}</span>` : ''}
             ${(c.targetStacks || []).map((s) => `<span class="tag">${escapeHtml(s)}</span>`).join('')}
             ${c.hasImage ? '<span class="tag" style="background:#fef3c7;color:#92400e">Flyer OCR</span>' : ''}
-            <span class="tag" style="background:${direct ? '#dcfce7' : '#f1f5f9'};color:${direct ? '#166534' : '#475569'}">${direct ? 'Direct Post URL' : 'Search Lookup'}</span>
+            <span class="tag" style="background:${direct ? '#dcfce7' : '#f1f5f9'};color:${direct ? '#166534' : '#475569'}">${direct ? 'Direct Post' : 'Search Lookup'}</span>
+            ${c.status === 'follow-up' ? `<span class="tag" style="background:#fef9c3;color:#854d0e">Follow-up${c.followUpDate ? `: ${escapeHtml(c.followUpDate)}` : ''}</span>` : ''}
           </div>
           ${
             c.matchReasons?.length
@@ -206,28 +334,68 @@ async function render() {
               ? `<div class="meta" style="margin-top:6px;color:#b45309">Missing: ${escapeHtml(c.missingSkills.slice(0, 4).join(', '))}</div>`
               : ''
           }
-          ${
-            c.emails?.length
-              ? `<div class="meta" style="margin-top:6px">Email: ${escapeHtml(c.emails.join(', '))}</div>`
-              : ''
-          }
         </div>
-        <div class="footer">
-          <span class="meta">${isCardApplied(c, appliedSet) ? 'Applied (hidden on next scan)' : c.aiSummarized ? 'AI Summarized' : 'Preliminary'}</span>
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button class="pill-btn del-btn" data-id="${escapeHtml(c.id)}" style="padding:4px 8px">Delete</button>
-            ${
-              isCardApplied(c, appliedSet)
-                ? `<span class="tag" style="background:#dcfce7;color:#166534;padding:5px 8px">✓ Applied</span>`
-                : `<button class="pill-btn applied-btn" data-id="${escapeHtml(c.id)}" style="padding:4px 8px;color:#047857;border-color:#a7f3d0">✓ Applied</button>`
-            }
-            ${hasExternalApply ? `<a class="pill-btn" style="text-decoration:none" href="${escapeHtml(c.applyUrl)}" target="_blank" rel="noreferrer">Apply ↗</a>` : ''}
-            <a class="link-btn" href="${escapeHtml(postHref)}" target="_blank" rel="noreferrer">${direct ? 'Open Post ↗' : 'Find Post ↗'}</a>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:12px;padding-top:10px;border-top:1px solid #f1f5f9">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            <a class="link-btn" style="background:#2563eb" href="${escapeHtml(gmailHref)}" target="_blank" rel="noreferrer">✉ Apply by Email</a>
+            <a class="pill-btn" style="text-decoration:none;padding:5px 8px" href="${escapeHtml(mailtoHref)}" title="Fallback mailto draft">mailto</a>
+            ${externalApplyUrl ? `<a class="link-btn" style="background:#7c3aed" href="${escapeHtml(externalApplyUrl)}" target="_blank" rel="noreferrer">Apply Link ↗</a>` : ''}
+            <button class="pill-btn copy-dm-btn" data-id="${escapeHtml(c.id)}" style="padding:5px 9px">📋 Copy DM</button>
+            <button class="pill-btn improve-ai-btn" data-id="${escapeHtml(c.id)}" style="padding:5px 9px;color:#059669;border-color:#a7f3d0">${aiDraft ? '✓ AI Draft Ready' : '✨ Improve with AI'}</button>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;justify-content:space-between">
+            <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">
+              <button class="pill-btn applied-btn" data-id="${escapeHtml(c.id)}" style="padding:4px 8px;color:#047857;border-color:#a7f3d0">✓ Applied</button>
+              <button class="pill-btn followup-btn" data-id="${escapeHtml(c.id)}" style="padding:4px 8px;color:#854d0e;border-color:#fde047">Follow-up</button>
+              <input type="date" class="followup-date" data-id="${escapeHtml(c.id)}" value="${escapeHtml(c.followUpDate || '')}" style="padding:3px 6px;border-radius:6px;border:1px solid #cbd5e1;font-size:11px" />
+              <button class="pill-btn skip-btn" data-id="${escapeHtml(c.id)}" style="padding:4px 8px;color:#b91c1c">Skip</button>
+            </div>
+            <a class="pill-btn" style="text-decoration:none;padding:4px 8px" href="${escapeHtml(postHref)}" target="_blank" rel="noreferrer">${direct ? 'Post ↗' : 'Find ↗'}</a>
           </div>
         </div>
       </div>`;
     })
     .join('');
+
+  for (const btn of document.querySelectorAll('.copy-dm-btn')) {
+    btn.addEventListener('click', async () => {
+      const id = btn.getAttribute('data-id');
+      const card = localCards.find((x) => x.id === id);
+      if (!card) return;
+      const aiDraft = aiDraftsMap.get(id);
+      const dmText = aiDraft?.dmText || buildLinkedInDmTemplate(card, profile);
+      await navigator.clipboard.writeText(dmText);
+      const prev = btn.textContent;
+      btn.textContent = '✓ DM Copied';
+      setTimeout(() => {
+        btn.textContent = prev;
+      }, 1500);
+    });
+  }
+
+  for (const btn of document.querySelectorAll('.improve-ai-btn')) {
+    btn.addEventListener('click', () => {
+      const id = btn.getAttribute('data-id');
+      const card = localCards.find((x) => x.id === id);
+      if (!card) return;
+      btn.disabled = true;
+      btn.textContent = 'Improving...';
+      chrome.runtime.sendMessage({ type: 'IMPROVE_APPLY_WITH_AI', card }, (res) => {
+        btn.disabled = false;
+        if (!res?.ok) {
+          btn.textContent = 'AI Failed';
+          alert(res?.error || 'Could not improve draft with AI.');
+          return;
+        }
+        aiDraftsMap.set(id, {
+          subject: res.subject,
+          body: res.body,
+          dmText: res.dmText,
+        });
+        render();
+      });
+    });
+  }
 
   for (const btn of document.querySelectorAll('.applied-btn')) {
     btn.addEventListener('click', async () => {
@@ -250,23 +418,81 @@ async function render() {
         ),
       ];
       const nextCards = cur.map((x) =>
-        x.id === id ? { ...x, status: 'Applied', appliedAt: new Date().toISOString() } : x
+        x.id === id ? { ...x, status: 'applied', appliedAt: new Date().toISOString() } : x
       );
       if (aiPicksMap) aiPicksMap.delete(id);
       await chrome.storage.local.set({ localCards: nextCards, appliedKeys: nextAppliedKeys });
+      chrome.runtime.sendMessage({ type: 'REFRESH_BADGE' });
       render();
     });
   }
 
-  for (const btn of document.querySelectorAll('.del-btn')) {
+  for (const btn of document.querySelectorAll('.followup-btn')) {
     btn.addEventListener('click', async () => {
       const id = btn.getAttribute('data-id');
+      const dateInput = document.querySelector(`.followup-date[data-id="${id}"]`);
+      const defaultDate = new Date(Date.now() + 3 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+      const followUpDate = dateInput?.value || defaultDate;
       const { localCards: cur = [] } = await chrome.storage.local.get(['localCards']);
-      await chrome.storage.local.set({ localCards: cur.filter((x) => x.id !== id) });
+      const nextCards = cur.map((x) =>
+        x.id === id ? { ...x, status: 'follow-up', followUpDate } : x
+      );
+      await chrome.storage.local.set({ localCards: nextCards });
+      render();
+    });
+  }
+
+  for (const input of document.querySelectorAll('.followup-date')) {
+    input.addEventListener('change', async () => {
+      const id = input.getAttribute('data-id');
+      const followUpDate = input.value || null;
+      const { localCards: cur = [] } = await chrome.storage.local.get(['localCards']);
+      const nextCards = cur.map((x) =>
+        x.id === id ? { ...x, status: followUpDate ? 'follow-up' : x.status, followUpDate } : x
+      );
+      await chrome.storage.local.set({ localCards: nextCards });
+      render();
+    });
+  }
+
+  for (const btn of document.querySelectorAll('.skip-btn')) {
+    btn.addEventListener('click', async () => {
+      const id = btn.getAttribute('data-id');
+      const { localCards: cur = [], skippedKeys: prevSkipped = [] } = await chrome.storage.local.get([
+        'localCards',
+        'skippedKeys',
+      ]);
+      const card = cur.find((x) => x.id === id);
+      const nextSkippedKeys = [
+        ...new Set(
+          [
+            ...prevSkipped,
+            id,
+            card?.dedupKey,
+            card?.fingerprint,
+            ...(card ? getCardContentKeys(card) : []),
+            card?.hasDirectPostUrl ? card.postUrl : null,
+          ].filter(Boolean)
+        ),
+      ];
+      const nextCards = cur.map((x) =>
+        x.id === id ? { ...x, status: 'skipped', skippedAt: new Date().toISOString() } : x
+      );
+      if (aiPicksMap) aiPicksMap.delete(id);
+      await chrome.storage.local.set({ localCards: nextCards, skippedKeys: nextSkippedKeys });
+      chrome.runtime.sendMessage({ type: 'REFRESH_BADGE' });
       render();
     });
   }
 }
+
+statusFilterSelect.addEventListener('change', render);
+only24hBtn.addEventListener('click', () => {
+  onlyLast24h = !onlyLast24h;
+  only24hBtn.classList.toggle('active', onlyLast24h);
+  only24hBtn.textContent = `Only last 24h: ${onlyLast24h ? 'ON' : 'OFF'}`;
+  render();
+});
 
 for (const btn of document.querySelectorAll('.city-pill')) {
   btn.addEventListener('click', () => {

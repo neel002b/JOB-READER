@@ -4,11 +4,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
+  applyQueueItemRetry,
+  buildApplyEmailDraft,
+  buildGmailComposeUrl,
   buildJobDedupeKeys,
+  buildLinkedInDmTemplate,
+  buildMailtoUrl,
   buildSearchTasksFromProfile,
   cardMatchesExpRange,
   computePostedAtFromAge,
   evaluatePostMatch,
+  extractContactInfo,
   parseExperienceRange,
   resetStuckProcessingItems,
 } from '../chrome-extension/shared.js';
@@ -23,6 +29,7 @@ test('manifest.json is valid MV3 with alarms + unlimitedStorage and no hosting p
   assert.equal(manifest.manifest_version, 3);
   assert.ok(manifest.permissions.includes('unlimitedStorage'));
   assert.ok(manifest.permissions.includes('alarms'));
+  assert.ok(manifest.permissions.includes('notifications'));
   assert.ok(manifest.host_permissions.includes('https://www.linkedin.com/*'));
   assert.ok(manifest.host_permissions.includes('https://generativelanguage.googleapis.com/*'));
   for (const hp of manifest.host_permissions) {
@@ -146,14 +153,110 @@ test('resetStuckProcessingItems resets processing queue items back to pending', 
   assert.equal(res.nextQueue[1].error, null);
 });
 
-test('buildSearchTasksFromProfile generates Full Stack, React/Inertia, and city queries from profile', () => {
-  const tasks = buildSearchTasksFromProfile({
+test('buildSearchTasksFromProfile generates Full Stack, React/Inertia, and defaults to past-24h with past-week option', () => {
+  const profile = {
     roleTitles: ['Laravel Developer', 'Full Stack Developer', 'React Developer'],
     preferredCities: ['Ahmedabad', 'Surat'],
     skills: ['PHP', 'Laravel', 'React.js', 'Inertia.js'],
     remoteOk: true,
-  });
-  assert.ok(tasks.some((t) => t.query.includes('Laravel AND (React OR Inertia)')));
-  assert.ok(tasks.some((t) => t.query.includes('"Full Stack Developer"')));
-  assert.ok(tasks.some((t) => t.city === 'Remote' && t.query.includes('India')));
+  };
+  const tasks24h = buildSearchTasksFromProfile(profile);
+  assert.ok(tasks24h.some((t) => t.query.includes('Laravel AND (React OR Inertia)')));
+  assert.ok(tasks24h.some((t) => t.query.includes('"Full Stack Developer"')));
+  assert.ok(tasks24h.some((t) => t.city === 'Remote' && t.query.includes('India')));
+  assert.ok(tasks24h.every((t) => t.url.includes('past-24h')));
+
+  const tasksWeek = buildSearchTasksFromProfile(profile, 'past-week');
+  assert.ok(tasksWeek.every((t) => t.url.includes('past-week')));
+});
+
+test('extractContactInfo captures emails, WhatsApp/+91, Google Forms, DM & comment cues', () => {
+  const text =
+    'Hiring Laravel dev! Send CV to HR@Acme.io or WhatsApp +91 98765 43210. You can also DM me or comment your email.';
+  const contact = extractContactInfo(
+    text,
+    ['https://docs.google.com/forms/d/e/123/viewform'],
+    'Priya Shah',
+    'https://www.linkedin.com/in/priyashah'
+  );
+  assert.deepEqual(contact.emails, ['hr@acme.io']);
+  assert.ok(contact.phones.includes('+919876543210'));
+  assert.ok(contact.whatsapp.includes('+919876543210'));
+  assert.deepEqual(contact.formsLinks, ['https://docs.google.com/forms/d/e/123/viewform']);
+  assert.equal(contact.dmRequested, true);
+  assert.equal(contact.commentEmailRequested, true);
+  assert.equal(contact.authorName, 'Priya Shah');
+  assert.equal(contact.authorUrl, 'https://www.linkedin.com/in/priyashah');
+});
+
+test('zero-AI Gmail, mailto, and LinkedIn DM template builders format drafts accurately', () => {
+  const card = {
+    title: 'Laravel + React Developer',
+    company: 'TechNova',
+    author: 'Riya Patel',
+    contact: { emails: ['jobs@technova.in'] },
+  };
+  const profile = {
+    name: 'Aarav Mehta',
+    totalYearsExp: 3,
+    primaryStack: ['PHP', 'Laravel', 'React.js'],
+    phone: '+91 9876501234',
+    noticePeriod: '15 days',
+  };
+
+  const draft = buildApplyEmailDraft(card, profile);
+  assert.equal(draft.to, 'jobs@technova.in');
+  assert.equal(draft.subject, 'Application for Laravel + React Developer - Aarav Mehta (3 yrs PHP/Laravel/React.js)');
+  assert.ok(draft.body.includes('Hi Riya,'));
+  assert.ok(draft.body.includes('Resume attached.'));
+  assert.ok(draft.body.includes('Notice period: 15 days.'));
+  assert.ok(draft.body.includes('+91 9876501234'));
+
+  const gmailUrl = buildGmailComposeUrl(card, profile);
+  assert.ok(gmailUrl.startsWith('https://mail.google.com/mail/?view=cm'));
+  assert.ok(gmailUrl.includes('to=jobs%40technova.in'));
+
+  const mailtoUrl = buildMailtoUrl(card, profile);
+  assert.ok(mailtoUrl.startsWith('mailto:jobs%40technova.in?subject='));
+
+  const dm = buildLinkedInDmTemplate(card, profile);
+  assert.ok(dm.includes('Hi Riya,'));
+  assert.ok(dm.includes('Laravel + React Developer'));
+  assert.ok(dm.includes('TechNova'));
+});
+
+test('applyQueueItemRetry retries up to 3 times before marking failed', () => {
+  const item0 = { id: 'q1', status: 'processing', imageBase64: 'abc' };
+  const r1 = applyQueueItemRetry(item0, 'Timeout', 3);
+  assert.equal(r1.status, 'pending');
+  assert.equal(r1.retryCount, 1);
+
+  const r2 = applyQueueItemRetry(r1, 'Timeout', 3);
+  assert.equal(r2.status, 'pending');
+  assert.equal(r2.retryCount, 2);
+
+  const r3 = applyQueueItemRetry(r2, 'Timeout', 3);
+  assert.equal(r3.status, 'failed');
+  assert.equal(r3.retryCount, 3);
+  assert.equal(r3.imageBase64, '');
+});
+
+test('avoidKeywords only checks first line/title and ignores python, java, .net', () => {
+  const profile = {
+    skills: ['PHP', 'Laravel', 'React.js'],
+    avoidKeywords: ['intern', 'python', 'java', '.net'],
+  };
+
+  // Language name in first line or body is ignored
+  const langPost = 'Hiring Laravel + React Developer (Python or Java bonus)\nApply now!';
+  assert.equal(evaluatePostMatch(langPost, false, profile).matched, true);
+
+  // "intern" on second line is not rejected; "intern" on first line is rejected
+  const bodyIntern = 'Hiring PHP Laravel Developer\nMust mentor 1 intern on team.';
+  assert.equal(evaluatePostMatch(bodyIntern, false, profile).matched, true);
+
+  const titleIntern = 'Hiring PHP Laravel Intern\nApply now!';
+  const rejected = evaluatePostMatch(titleIntern, false, profile);
+  assert.equal(rejected.matched, false);
+  assert.equal(rejected.reasonKey, 'avoidKeyword');
 });

@@ -1,4 +1,5 @@
 import {
+  applyQueueItemRetry,
   buildJobDedupeKeys,
   buildPostFingerprint,
   buildProfilePromptContext,
@@ -544,14 +545,16 @@ async function resolveMissingPostUrlsInMainWorld(tabId, posts) {
 }
 
 async function savePostsLocally(posts, cityHint) {
-  const { localQueue = [], localCards = [], appliedKeys = [], profile = null } = await getStore([
+  const { localQueue = [], localCards = [], appliedKeys = [], skippedKeys = [], profile = null } = await getStore([
     'localQueue',
     'localCards',
     'appliedKeys',
+    'skippedKeys',
     'profile',
   ]);
   const seen = new Set([
     ...appliedKeys,
+    ...skippedKeys,
     ...localQueue.flatMap((q) => [q.dedupKey, q.activityId, q.fingerprint, ...(q.contentKeys || [])].filter(Boolean)),
     ...localCards.flatMap((c) =>
       [
@@ -616,6 +619,7 @@ async function savePostsLocally(posts, cityHint) {
       externalLinks: post.externalLinks || [],
       cityHint: prelimCard.city,
       author: post.author || '',
+      authorUrl: post.authorUrl || '',
       postedAge: post.postedAge || '',
       postedAt: prelimCard.postedAt,
       text: post.text || '',
@@ -635,7 +639,9 @@ async function savePostsLocally(posts, cityHint) {
 
   const cutoffMs = Date.now() - 60 * 24 * 60 * 60 * 1000;
   const allCards = [...newlyAddedCards, ...nextCards].filter(
-    (c) => c.status === 'Applied' || (Date.parse(c.fetchedAt || c.postedAt || '') || Date.now()) >= cutoffMs
+    (c) =>
+      ['Applied', 'applied', 'follow-up'].includes(c.status) ||
+      (Date.parse(c.fetchedAt || c.postedAt || '') || Date.now()) >= cutoffMs
   );
   const prunedQueue = nextQueue.filter(
     (q) => q.status === 'pending' || q.status === 'processing' || (Date.parse(q.createdAt || '') || Date.now()) >= cutoffMs
@@ -647,6 +653,7 @@ async function savePostsLocally(posts, cityHint) {
     duplicate,
     totalQueued: prunedQueue.length,
     totalCards: allCards.length,
+    newlyAddedCards,
   };
 }
 
@@ -694,10 +701,10 @@ async function incrementDailyUsage() {
   return next.count;
 }
 
-async function runCityScan({ cityIds = null, scrollSteps = 3 } = {}) {
+async function runCityScan({ cityIds = null, scrollSteps = 3, datePosted = 'past-24h' } = {}) {
   stopScanRequested = false;
   const { profile = null } = await getStore(['profile']);
-  const allTasks = buildSearchTasksFromProfile(profile);
+  const allTasks = buildSearchTasksFromProfile(profile, datePosted);
   const tasks = Array.isArray(cityIds) && cityIds.length
     ? allTasks.filter((t) => cityIds.includes(t.id))
     : allTasks;
@@ -707,21 +714,20 @@ async function runCityScan({ cityIds = null, scrollSteps = 3 } = {}) {
   }
 
   const usageBefore = await getDailyUsageState();
-  if (usageBefore.count >= usageBefore.cap) {
-    const msg = `Daily scan cap reached (${usageBefore.count}/${usageBefore.cap}). Raise cap in popup to continue.`;
+  const effectiveCap = Math.max(usageBefore.cap, tasks.length);
+  if (usageBefore.count >= effectiveCap) {
+    const msg = `Daily scan cap reached (${usageBefore.count}/${effectiveCap}). Raise cap in popup to continue.`;
     await setStore({ scanState: { running: false, message: msg } });
     return { ok: false, error: msg };
   }
 
-  let [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  let tabId = activeTab?.id;
-  if (!tabId || !activeTab.url?.includes('linkedin.com')) {
-    const created = await chrome.tabs.create({ url: tasks[0].url });
-    tabId = created.id;
-  }
+  const created = await chrome.tabs.create({ url: tasks[0].url, active: false });
+  const tabId = created.id;
+  let keepTabForLogin = false;
 
   let totalAdded = 0;
   let anyLayoutChanged = false;
+  const allNewCards = [];
   const aggStats = {
     totalChecked: 0,
     matched: 0,
@@ -734,72 +740,84 @@ async function runCityScan({ cityIds = null, scrollSteps = 3 } = {}) {
     avoidKeyword: 0,
   };
 
-  for (let i = 0; i < tasks.length; i += 1) {
-    if (stopScanRequested) break;
-    const usage = await getDailyUsageState();
-    if (usage.count >= usage.cap) {
+  try {
+    for (let i = 0; i < tasks.length; i += 1) {
+      if (stopScanRequested) break;
+      const usage = await getDailyUsageState();
+      const loopCap = Math.max(usage.cap, tasks.length);
+      if (usage.count >= loopCap) {
+        await setStore({
+          scanState: {
+            running: false,
+            totalAdded,
+            message: `Paused at daily cap (${usage.count}/${loopCap}). ${formatDiagnosticsSummary(aggStats, totalAdded)}`,
+          },
+        });
+        break;
+      }
+
+      const task = tasks[i];
       await setStore({
         scanState: {
-          running: false,
-          totalAdded,
-          message: `Paused at daily cap (${usage.count}/${usage.cap}). ${formatDiagnosticsSummary(aggStats, totalAdded)}`,
-        },
-      });
-      break;
-    }
-
-    const task = tasks[i];
-    await setStore({
-      scanState: {
-        running: true,
-        currentCity: task.city,
-        step: i + 1,
-        totalSteps: tasks.length,
-        totalAdded,
-        message: `[${task.city}] (${i + 1}/${tasks.length}) Searching...`,
-      },
-    });
-
-    await chrome.tabs.update(tabId, { url: task.url });
-    await waitForTabComplete(tabId, 20000);
-    await randomDelay(1800, 3500);
-    await incrementDailyUsage();
-
-    const tabInfo = await chrome.tabs.get(tabId);
-    if (/linkedin\.com\/(?:uas\/login|checkpoint)/i.test(tabInfo.url || '')) {
-      await setStore({
-        scanState: {
-          running: false,
+          running: true,
           currentCity: task.city,
           step: i + 1,
           totalSteps: tasks.length,
           totalAdded,
-          message: 'LinkedIn sign-in / checkpoint required. Sign in and scan again.',
+          message: `[${task.city}] (${i + 1}/${tasks.length}) Searching...`,
         },
       });
-      return { ok: false, needsLinkedInLogin: true };
+
+      if (i > 0) {
+        await chrome.tabs.update(tabId, { url: task.url });
+      }
+      await waitForTabComplete(tabId, 20000);
+      await randomDelay(1800, 3500);
+      await incrementDailyUsage();
+
+      const tabInfo = await chrome.tabs.get(tabId);
+      if (/linkedin\.com\/(?:uas\/login|checkpoint)/i.test(tabInfo.url || '')) {
+        keepTabForLogin = true;
+        await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+        await setStore({
+          scanState: {
+            running: false,
+            currentCity: task.city,
+            step: i + 1,
+            totalSteps: tasks.length,
+            totalAdded,
+            message: 'LinkedIn sign-in / checkpoint required. Sign in and scan again.',
+          },
+        });
+        return { ok: false, needsLinkedInLogin: true };
+      }
+
+      await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
+      const scanRes = await chrome.tabs.sendMessage(tabId, {
+        type: 'SCAN_LINKEDIN_POSTS',
+        scrollSteps,
+        maxResults: 15,
+        cityHint: task.city === 'Remote' ? 'Remote' : task.city,
+        profile,
+      });
+
+      if (scanRes?.layoutChanged) anyLayoutChanged = true;
+      if (scanRes?.ok && Array.isArray(scanRes.posts)) {
+        const resolvedPosts = await resolveMissingPostUrlsInMainWorld(tabId, scanRes.posts);
+        const saved = await savePostsLocally(resolvedPosts, task.city === 'Remote' ? 'Remote' : task.city);
+        totalAdded += saved.added;
+        if (saved.newlyAddedCards?.length) allNewCards.push(...saved.newlyAddedCards);
+        mergeStats(aggStats, scanRes.stats, saved.duplicate);
+      } else if (scanRes?.stats) {
+        mergeStats(aggStats, scanRes.stats, 0);
+      }
+
+      if (i + 1 < tasks.length) await randomDelay(1500, 4000);
     }
-
-    await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
-    const scanRes = await chrome.tabs.sendMessage(tabId, {
-      type: 'SCAN_LINKEDIN_POSTS',
-      scrollSteps,
-      maxResults: 15,
-      cityHint: task.city === 'Remote' ? 'Remote' : task.city,
-      profile,
-    });
-
-    if (scanRes?.layoutChanged) anyLayoutChanged = true;
-    if (scanRes?.ok && Array.isArray(scanRes.posts)) {
-      const resolvedPosts = await resolveMissingPostUrlsInMainWorld(tabId, scanRes.posts);
-      const saved = await savePostsLocally(resolvedPosts, task.city === 'Remote' ? 'Remote' : task.city);
-      totalAdded += saved.added;
-      mergeStats(aggStats, scanRes.stats, saved.duplicate);
-    } else if (scanRes?.stats) {
-      mergeStats(aggStats, scanRes.stats, 0);
+  } finally {
+    if (tabId && !keepTabForLogin) {
+      await chrome.tabs.remove(tabId).catch(() => {});
     }
-
-    if (i + 1 < tasks.length) await randomDelay(1500, 4000);
   }
 
   const finalMessage =
@@ -823,6 +841,7 @@ async function runCityScan({ cityIds = null, scrollSteps = 3 } = {}) {
   if (geminiApiKey && totalAdded > 0) {
     chrome.alarms.create(QUEUE_ALARM_NAME, { delayInMinutes: 0.05 });
   }
+  await updateBadgeAndNotify(allNewCards);
 
   return { ok: true, totalAdded, message: finalMessage };
 }
@@ -841,55 +860,83 @@ function parseGeminiJsonReply(rawReply = '') {
 }
 
 async function callGemini(parts, apiKey, maxOutputTokens = 1600) {
-  const res = await fetch(GEMINI_ENDPOINT, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-goog-api-key': apiKey,
-    },
-    body: JSON.stringify({
-      contents: [{ parts }],
-      generationConfig: {
-        temperature: 0.1,
-        maxOutputTokens,
-        responseMimeType: 'application/json',
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25000);
+  try {
+    const res = await fetch(GEMINI_ENDPOINT, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-goog-api-key': apiKey,
       },
-    }),
-  });
+      body: JSON.stringify({
+        contents: [{ parts }],
+        generationConfig: {
+          temperature: 0.1,
+          maxOutputTokens,
+          responseMimeType: 'application/json',
+        },
+      }),
+    });
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    const err = new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 140)}`);
-    err.status = res.status;
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      const err = new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 140)}`);
+      err.status = res.status;
+      throw err;
+    }
+    const json = await res.json();
+    const rawReply = json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    return parseGeminiJsonReply(rawReply);
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      throw new Error('Gemini request timed out after 25s. Try again.');
+    }
     throw err;
+  } finally {
+    clearTimeout(timer);
   }
-  const json = await res.json();
-  const rawReply = json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-  return parseGeminiJsonReply(rawReply);
 }
 
 async function buildResumeProfileWithGemini(resumeText, apiKey) {
-  const prompt = `Extract a structured candidate profile from this resume text.
+  const prompt = `Extract a structured candidate profile from this resume or preference text.
 Return ONLY valid JSON with these exact keys:
 {
-  "name": string,
+  "name": string (use "Candidate" if no person name is present),
   "totalYearsExp": number,
   "skills": string[],
   "primaryStack": string[],
   "secondaryStack": string[],
   "roleTitles": string[] (3-5 concise job search titles like "PHP Developer", "Laravel Developer", "Full Stack Developer", "React Developer"),
-  "preferredCities": string[] (cities found in resume or ["Ahmedabad", "Surat", "Gandhinagar", "Vadodara"]),
+  "preferredCities": string[] (cities found in text or ["Ahmedabad", "Surat", "Gandhinagar", "Vadodara"]),
   "remoteOk": boolean,
   "minSalary": string | null,
+  "phone": string | null,
+  "noticePeriod": string | null,
   "avoidKeywords": string[] (e.g. ["intern", "internship", "trainee"])
 }`;
 
-  const parsed = await callGemini([{ text: prompt }, { text: `Resume:\n${resumeText.slice(0, 6000)}` }], apiKey, 700);
-  if (!parsed || typeof parsed !== 'object' || !parsed.name) {
+  const parsed = await callGemini([{ text: prompt }, { text: `Resume:\n${resumeText.slice(0, 6000)}` }], apiKey, 1200);
+  if (!parsed || typeof parsed !== 'object') {
     throw new Error('Gemini could not extract a valid profile from resume text.');
   }
-  await setStore({ profile: parsed });
-  return parsed;
+  const normalized = {
+    name: String(parsed.name || '').trim() || 'Candidate',
+    totalYearsExp: Number.isFinite(Number(parsed.totalYearsExp)) ? Number(parsed.totalYearsExp) : 2.5,
+    skills: Array.isArray(parsed.skills) && parsed.skills.length ? parsed.skills : ['PHP', 'Laravel', 'React.js'],
+    primaryStack: Array.isArray(parsed.primaryStack) && parsed.primaryStack.length ? parsed.primaryStack : ['PHP', 'Laravel', 'React.js'],
+    secondaryStack: Array.isArray(parsed.secondaryStack) ? parsed.secondaryStack : ['Node.js', 'Express.js'],
+    roleTitles: Array.isArray(parsed.roleTitles) && parsed.roleTitles.length ? parsed.roleTitles : ['PHP Developer', 'Laravel Developer', 'Full Stack Developer'],
+    preferredCities: Array.isArray(parsed.preferredCities) && parsed.preferredCities.length ? parsed.preferredCities : ['Ahmedabad', 'Surat', 'Gandhinagar', 'Vadodara'],
+    remoteOk: parsed.remoteOk !== false,
+    minSalary: parsed.minSalary || null,
+    phone: parsed.phone || null,
+    noticePeriod: parsed.noticePeriod || null,
+    avoidKeywords: Array.isArray(parsed.avoidKeywords) ? parsed.avoidKeywords : ['intern', 'internship', 'trainee'],
+  };
+  await setStore({ profile: normalized });
+  return normalized;
 }
 
 const CARD_SCHEMA_DESC = `{
@@ -908,7 +955,7 @@ const CARD_SCHEMA_DESC = `{
   "emails": string[],
   "phones": string[],
   "applyLink": string|null,
-  "summary": string,
+  "summary": string (concise, max 25 words),
   "matchScore": number (0-100 vs candidate profile),
   "matchReasons": string[],
   "missingSkills": string[]
@@ -952,7 +999,7 @@ ${CARD_SCHEMA_DESC}`;
   const res = await callGemini(
     [{ text: prompt }, { text: `Posts JSON:\n${JSON.stringify(payload)}` }],
     apiKey,
-    2400
+    5000
   );
   return Array.isArray(res) ? res : [res];
 }
@@ -974,22 +1021,34 @@ function buildFinalCardFromGemini(item, parsed) {
   const reqSkills = Array.isArray(parsed.requiredSkills) ? parsed.requiredSkills : [];
   const niceSkills = Array.isArray(parsed.niceToHaveSkills) ? parsed.niceToHaveSkills : [];
   const title = parsed.title || 'Job Opportunity';
+  const contact = extractContactInfo(
+    `${parsed.summary || ''}\n${item.text || ''}`,
+    [...(item.externalLinks || []), parsed.applyLink].filter(Boolean),
+    item.author || '',
+    item.authorUrl || ''
+  );
+  const mergedEmails = [...new Set([...emails.map((e) => e.toLowerCase()), ...contact.emails])];
+  const mergedPhones = [...new Set([...phones, ...contact.phones])];
+  contact.emails = mergedEmails;
+  contact.phones = mergedPhones;
 
   return {
     id: item.id,
     dedupKey: item.dedupKey,
-    fingerprint: item.fingerprint || buildPostFingerprint(item.author, item.text, emails),
+    fingerprint: item.fingerprint || buildPostFingerprint(item.author, item.text, mergedEmails),
     contentKeys: buildJobDedupeKeys({
       author: item.author || parsed.company,
       company: parsed.company || item.author,
       title,
       rawBody: `${parsed.summary || ''} ${item.text || ''}`,
-      emails,
+      emails: mergedEmails,
       city,
       experienceMin: expMin,
       experienceMax: expMax,
     }),
     title,
+    author: item.author || '',
+    authorUrl: item.authorUrl || '',
     company: parsed.company || item.author || 'LinkedIn Hiring Post',
     location: parsed.location || city,
     city,
@@ -1003,8 +1062,9 @@ function buildFinalCardFromGemini(item, parsed) {
     skills: [...new Set([...reqSkills, ...niceSkills])],
     targetStacks: inferStacks(combined),
     hashtags: item.hashtags || [],
-    emails,
-    phones,
+    emails: mergedEmails,
+    phones: mergedPhones,
+    contact,
     summary: parsed.summary || '',
     extractedText: item.text || '',
     excerpt: parsed.summary || '',
@@ -1014,7 +1074,7 @@ function buildFinalCardFromGemini(item, parsed) {
       parsed.applyLink ||
       item.externalLinks?.[0] ||
       item.postUrl ||
-      (emails[0] ? `mailto:${emails[0]}` : 'https://www.linkedin.com'),
+      (mergedEmails[0] ? `mailto:${mergedEmails[0]}` : 'https://www.linkedin.com'),
     postedAge: item.postedAge || '',
     postedAt: item.postedAt || item.createdAt,
     fetchedAt: item.fetchedAt || item.createdAt,
@@ -1022,6 +1082,7 @@ function buildFinalCardFromGemini(item, parsed) {
     source: item.hasImage ? 'LinkedIn Post (AI Image)' : 'LinkedIn Post (AI)',
     sourceType: 'live',
     status: 'new',
+    followUpDate: null,
     isHiring: true,
     aiSummarized: true,
     matchScore: Math.max(0, Math.min(100, Number(parsed.matchScore ?? 50))),
@@ -1076,11 +1137,12 @@ async function processQueueStep() {
       const byId = new Map(results.filter(Boolean).map((r) => [r.id, r]));
       const latest = await getStore(['localQueue', 'localCards']);
       let nextCards = [...(latest.localCards || [])];
+      const newlyFinalizedCards = [];
       const nextQueue = (latest.localQueue || []).map((q) => {
         if (!batchIds.has(q.id)) return q;
         const parsed = byId.get(q.id) || (batch.length === 1 ? results[0] : null);
         if (!parsed) {
-          return { ...q, status: 'failed', imageBase64: '', error: 'Missing item in Gemini batch response' };
+          return applyQueueItemRetry(q, 'Missing item in Gemini batch response', 3);
         }
         // Trust Gemini's structured result directly (no second regex override!)
         if (parsed.isEmployerHiring === false || parsed.isJobPost === false) {
@@ -1095,6 +1157,7 @@ async function processQueueStep() {
         }
 
         const card = buildFinalCardFromGemini(q, parsed);
+        newlyFinalizedCards.push(card);
         nextCards = [card, ...nextCards.filter((c) => c.id !== card.id)];
         return {
           ...q,
@@ -1116,6 +1179,7 @@ async function processQueueStep() {
             : 'Gemini queue complete.',
         },
       });
+      await updateBadgeAndNotify(newlyFinalizedCards);
 
       if (morePending) {
         chrome.alarms.create(QUEUE_ALARM_NAME, { delayInMinutes: 0.12 });
@@ -1124,11 +1188,13 @@ async function processQueueStep() {
     } catch (err) {
       const latest = await getStore(['localQueue']);
       const isRateLimit = err.status === 429;
-      const nextQueue = (latest.localQueue || []).map((q) =>
-        batchIds.has(q.id)
-          ? { ...q, status: isRateLimit ? 'pending' : 'failed', imageBase64: isRateLimit ? q.imageBase64 : '', error: err.message }
-          : q
-      );
+      const nextQueue = (latest.localQueue || []).map((q) => {
+        if (!batchIds.has(q.id)) return q;
+        if (isRateLimit) {
+          return { ...q, status: 'pending', error: err.message };
+        }
+        return applyQueueItemRetry(q, err.message, 3);
+      });
       const morePending = nextQueue.some((q) => q.status === 'pending');
       await setStore({
         localQueue: nextQueue,
@@ -1161,7 +1227,58 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const { geminiApiKey = '' } = await getStore(['geminiApiKey']);
       if (!geminiApiKey) return { ok: false, error: 'Save your Gemini API key first.' };
       const profile = await buildResumeProfileWithGemini(msg.resumeText || '', geminiApiKey);
+      if (msg.phone || msg.noticePeriod) {
+        profile.phone = msg.phone || profile.phone || null;
+        profile.noticePeriod = msg.noticePeriod || profile.noticePeriod || null;
+        await setStore({ profile });
+      }
       return { ok: true, profile };
+    })()
+      .then((r) => sendResponse(r))
+      .catch((e) => sendResponse({ ok: false, error: e.message }));
+    return true;
+  }
+  if (msg?.type === 'SAVE_PROFILE_CONTACT') {
+    (async () => {
+      const { profile = null } = await getStore(['profile']);
+      const next = {
+        ...(profile || {
+          name: 'Candidate',
+          totalYearsExp: 2.5,
+          skills: ['PHP', 'Laravel', 'React.js'],
+          primaryStack: ['PHP', 'Laravel', 'React.js'],
+          secondaryStack: ['Node.js', 'Express.js'],
+          roleTitles: ['PHP Developer', 'Laravel Developer', 'Full Stack Developer'],
+          preferredCities: ['Ahmedabad', 'Surat', 'Gandhinagar', 'Vadodara'],
+          remoteOk: true,
+          avoidKeywords: ['intern', 'internship', 'trainee'],
+        }),
+        phone: String(msg.phone || '').trim() || null,
+        noticePeriod: String(msg.noticePeriod || '').trim() || null,
+      };
+      await setStore({ profile: next });
+      return { ok: true, profile: next };
+    })()
+      .then((r) => sendResponse(r))
+      .catch((e) => sendResponse({ ok: false, error: e.message }));
+    return true;
+  }
+  if (msg?.type === 'RETRY_FAILED_QUEUE') {
+    (async () => {
+      const { localQueue = [] } = await getStore(['localQueue']);
+      let resetCount = 0;
+      const nextQueue = localQueue.map((q) => {
+        if (q.status === 'failed') {
+          resetCount += 1;
+          return { ...q, status: 'pending', retryCount: 0, error: null };
+        }
+        return q;
+      });
+      await setStore({ localQueue: nextQueue });
+      if (resetCount > 0) {
+        chrome.alarms.create(QUEUE_ALARM_NAME, { delayInMinutes: 0.05 });
+      }
+      return { ok: true, resetCount };
     })()
       .then((r) => sendResponse(r))
       .catch((e) => sendResponse({ ok: false, error: e.message }));
@@ -1182,9 +1299,63 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return false;
   }
   if (msg?.type === 'START_CITY_SCAN') {
-    runCityScan({ cityIds: msg.cityIds || null, scrollSteps: msg.scrollSteps || 3 })
+    runCityScan({
+      cityIds: msg.cityIds || null,
+      scrollSteps: msg.scrollSteps || 3,
+      datePosted: msg.datePosted || 'past-24h',
+    })
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+  if (msg?.type === 'UPDATE_AUTO_SCAN_ALARM') {
+    (async () => {
+      const config = {
+        enabled: Boolean(msg.enabled),
+        intervalMinutes: Math.max(180, Math.min(720, Number(msg.intervalMinutes) || 480)),
+      };
+      await setStore({ autoScanConfig: config });
+      await syncAutoScanAlarm();
+      return { ok: true, autoScanConfig: config };
+    })()
+      .then((r) => sendResponse(r))
+      .catch((e) => sendResponse({ ok: false, error: e.message }));
+    return true;
+  }
+  if (msg?.type === 'REFRESH_BADGE') {
+    updateBadgeAndNotify([])
+      .then(() => sendResponse({ ok: true }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+  if (msg?.type === 'IMPROVE_APPLY_WITH_AI') {
+    (async () => {
+      const { geminiApiKey = '', profile = null } = await getStore(['geminiApiKey', 'profile']);
+      if (!geminiApiKey) return { ok: false, error: 'Save your Gemini API key first.' };
+      const card = msg.card || {};
+      const profileCtx = buildProfilePromptContext(profile);
+      const prompt = `Write a concise, tailored job application email and LinkedIn DM for this candidate and job.
+Candidate: ${profileCtx}
+${profile?.phone ? `Phone: ${profile.phone}` : ''}
+${profile?.noticePeriod ? `Notice period: ${profile.noticePeriod}` : ''}
+Job Title: ${card.title || 'Developer'}
+Company: ${card.company || 'Hiring Team'}
+Author: ${card.author || ''}
+Summary/Post: ${(card.summary || card.extractedText || '').slice(0, 700)}
+
+Rules:
+- Email body MUST be <= 120 words, mention years of experience, relevant stack, notice period if provided, and include the exact line "Resume attached."
+- Return ONLY JSON: { "subject": string, "body": string, "dmText": string }`;
+      const parsed = await callGemini([{ text: prompt }], geminiApiKey, 500);
+      return {
+        ok: true,
+        subject: parsed.subject || '',
+        body: parsed.body || '',
+        dmText: parsed.dmText || '',
+      };
+    })()
+      .then((r) => sendResponse(r))
+      .catch((e) => sendResponse({ ok: false, error: e.message }));
     return true;
   }
   if (msg?.type === 'STOP_CITY_SCAN') {
@@ -1260,6 +1431,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (geminiApiKey && saved.added > 0) {
         chrome.alarms.create(QUEUE_ALARM_NAME, { delayInMinutes: 0.05 });
       }
+      await updateBadgeAndNotify(saved.newlyAddedCards || []);
       return {
         ok: true,
         found: resolvedPosts.length,
