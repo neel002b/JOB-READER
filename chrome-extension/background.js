@@ -4,54 +4,39 @@ function buildPastWeekSearchUrl(query) {
   )}&origin=CLUSTER_EXPANSION&datePosted=%5B%22past-week%22%5D&sortBy=%5B%22date_posted%22%5D`;
 }
 
+// Follows LinkedIn Boolean precedence: "" -> () -> NOT -> AND -> OR (uppercase operators, <= 4 per query)
+const cityQueries = (city) => [
+  `hiring AND ${city} AND ("PHP developer" OR "Laravel developer" OR "Node.js developer") NOT intern`,
+  `(PHP OR Laravel) AND hiring AND (${city} OR #${city}Jobs) NOT intern`,
+];
+
 export const CITY_SEARCHES = [
   {
     id: 'ahmedabad',
     city: 'Ahmedabad',
-    queries: [
-      '#AhmedabadJobs Hiring #PHPDeveloper',
-      '#AhmedabadJobs Hiring #LaravelDeveloper',
-      '#AhmedabadJobs Hiring #FullStackDeveloper',
-      '#AhmedabadJobs Hiring #NodeJS Express',
-    ],
+    queries: cityQueries('Ahmedabad'),
   },
   {
     id: 'surat',
     city: 'Surat',
-    queries: [
-      '#SuratJobs Hiring #PHPDeveloper',
-      '#SuratJob Hiring #LaravelDeveloper',
-      '#SuratJobs Hiring #WebDeveloper',
-      '#SuratJobs Hiring #NodeJS Express',
-    ],
+    queries: cityQueries('Surat'),
   },
   {
     id: 'gandhinagar',
     city: 'Gandhinagar',
-    queries: [
-      '#GandhinagarJobs Hiring #PHPDeveloper',
-      '#GandhinagarJobs Hiring #LaravelDeveloper',
-    ],
+    queries: cityQueries('Gandhinagar'),
   },
   {
     id: 'vadodara',
     city: 'Vadodara',
-    queries: [
-      '#VadodaraJobs Hiring #PHPDeveloper',
-      '#VadodaraJobs Hiring #LaravelDeveloper',
-    ],
+    queries: cityQueries('Vadodara'),
   },
   {
     id: 'hashtags',
     city: 'Hashtags',
     queries: [
-      '#GujaratJobs Hiring #PHPJobs',
-      '#TechHiring #LaravelDeveloper #Hiring',
-      '#PHPDeveloper #Hiring #ITJobs',
-      '#TechHiring #FullStackDeveloper #WebDeveloper',
-      '#Hiring #PHPDeveloper #RemoteJobs #ITJobs',
-      '#PHPJobs #ContractHiring #RemoteJobs',
-      '#Hiring #NodeJS #ExpressJS #RemoteJobs',
+      'hiring AND remote AND India AND ("PHP developer" OR "Laravel developer") NOT intern',
+      'hiring AND remote AND India AND ("Node.js developer" OR Express) NOT intern',
     ],
   },
 ];
@@ -165,6 +150,50 @@ function buildTargetedFallbackUrl(post, cityHint) {
   return `https://www.linkedin.com/search/results/content/?keywords=${encodeURIComponent(q)}&datePosted=%5B%22past-week%22%5D&sortBy=%5B%22date_posted%22%5D`;
 }
 
+function extractCompanyDomainSlug(company = '', rawBody = '', emails = []) {
+  const emailList = emails || [];
+  for (const em of emailList) {
+    const domain = String(em).toLowerCase().split('@')[1] || '';
+    const domainName = domain.split('.')[0] || '';
+    if (domainName && !/^(gmail|yahoo|outlook|hotmail|proton|icloud|zoho|live)$/i.test(domainName)) {
+      return domainName.replace(/[^a-z0-9]/g, '');
+    }
+    const localPrefix = String(em).toLowerCase().split('@')[0] || '';
+    const parts = localPrefix.split(/[._-]/).filter((p) => p.length >= 4 && !/^(hr|jobs|career|careers|info|admin|talent)$/i.test(p));
+    if (parts.length > 1) return parts[parts.length - 1].replace(/[^a-z0-9]/g, '');
+  }
+  const atMatch = String(rawBody || '').match(/\b(?:at|join)\s+([A-Z][A-Za-z0-9]{2,24})\b/);
+  if (atMatch) return atMatch[1].toLowerCase();
+  return String(company || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '')
+    .slice(0, 20);
+}
+
+function buildJobDedupeKeys({ author = '', company = '', rawBody = '', emails = [], city = '', stacks = [] }) {
+  const keys = [];
+  for (const em of emails || []) {
+    const clean = String(em).trim().toLowerCase();
+    if (clean) keys.push(`email:${clean}`);
+  }
+  const cleanDesc = String(rawBody || '')
+    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, ' ')
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/#\S+/g, ' ')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+  if (cleanDesc.length >= 30) {
+    keys.push(`desc:${cleanDesc.slice(0, 110)}`);
+  }
+  const orgSlug = extractCompanyDomainSlug(company || author, rawBody, emails);
+  const stackKey = (stacks?.[0] || 'php').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const cityKey = String(city || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (orgSlug.length >= 3 && stackKey && cityKey) {
+    keys.push(`orgrole:${orgSlug}|${stackKey}|${cityKey}`);
+  }
+  return [...new Set(keys)];
+}
+
 function buildPostFingerprint(author = '', rawBody = '', emails = []) {
   const normAuthor = String(author || '')
     .toLowerCase()
@@ -200,11 +229,21 @@ function buildPreliminaryCard(post, cityHint) {
   const applyLink = post.externalLinks?.[0] || postLink || (emails[0] ? `mailto:${emails[0]}` : 'https://www.linkedin.com');
   const cleanId = String(post.activityId || '').replace(/[^a-zA-Z0-9_-]/g, '');
   const fingerprint = buildPostFingerprint(post.author || '', rawBody, emails);
+  const targetStacks = inferStacks(combined);
+  const contentKeys = buildJobDedupeKeys({
+    author: post.author || '',
+    company: post.sourceName || '',
+    rawBody,
+    emails,
+    city,
+    stacks: targetStacks,
+  });
 
   return {
     id: `post-${cleanId}`,
     dedupKey: hasDirectPostUrl ? postLink : `text-${cleanId}`,
     fingerprint,
+    contentKeys,
     title,
     company: post.author || post.sourceName || `LinkedIn (${city})`,
     postedAge: post.postedAge || '',
@@ -217,7 +256,7 @@ function buildPreliminaryCard(post, cityHint) {
     hashtags: post.hashtags || [],
     emails,
     phones: [],
-    summary: (rawBody || 'Attached hiring image — summarizing with Gemini...').slice(0, 280),
+    summary: (rawBody || 'Attached hiring image — summarizing with Gemini...').slice(0, 550),
     extractedText: rawBody,
     description: [
       rawBody || 'Attached hiring flyer image.',
@@ -492,9 +531,23 @@ async function savePostsLocally(posts, cityHint) {
   ]);
   const seen = new Set([
     ...appliedKeys,
-    ...localQueue.flatMap((q) => [q.dedupKey, q.activityId, q.fingerprint].filter(Boolean)),
+    ...localQueue.flatMap((q) => [q.dedupKey, q.activityId, q.fingerprint, ...(q.contentKeys || [])].filter(Boolean)),
     ...localCards.flatMap((c) =>
-      [c.dedupKey, c.id, c.fingerprint, c.hasDirectPostUrl ? c.postUrl : null].filter(Boolean)
+      [
+        c.dedupKey,
+        c.id,
+        c.fingerprint,
+        ...(c.contentKeys || []),
+        ...buildJobDedupeKeys({
+          author: c.company,
+          company: c.company,
+          rawBody: c.extractedText || c.summary || '',
+          emails: c.emails || [],
+          city: c.city,
+          stacks: c.targetStacks || [],
+        }),
+        c.hasDirectPostUrl ? c.postUrl : null,
+      ].filter(Boolean)
     ),
   ]);
 
@@ -511,6 +564,7 @@ async function savePostsLocally(posts, cityHint) {
       prelimCard.dedupKey,
       prelimCard.id,
       prelimCard.fingerprint,
+      ...(prelimCard.contentKeys || []),
       prelimCard.hasDirectPostUrl ? prelimCard.postUrl : null,
     ].filter(Boolean);
     if (dedupKeys.some((k) => seen.has(k))) continue;
@@ -528,6 +582,7 @@ async function savePostsLocally(posts, cityHint) {
       activityId: post.activityId,
       dedupKey: prelimCard.dedupKey,
       fingerprint: prelimCard.fingerprint,
+      contentKeys: prelimCard.contentKeys || [],
       postUrl: prelimCard.postUrl,
       hasDirectPostUrl: prelimCard.hasDirectPostUrl,
       externalLinks: post.externalLinks || [],
@@ -549,8 +604,16 @@ async function savePostsLocally(posts, cityHint) {
     added += 1;
   }
 
-  await setStore({ localQueue: nextQueue, localCards: [...newlyAddedCards, ...nextCards] });
-  return { added, totalQueued: nextQueue.length, totalCards: nextCards.length + newlyAddedCards.length };
+  const cutoffMs = Date.now() - 60 * 24 * 60 * 60 * 1000;
+  const allCards = [...newlyAddedCards, ...nextCards].filter(
+    (c) => c.status === 'Applied' || (Date.parse(c.fetchedAt || c.postedAt || '') || Date.now()) >= cutoffMs
+  );
+  const prunedQueue = nextQueue.filter(
+    (q) => q.status === 'pending' || q.status === 'processing' || (Date.parse(q.createdAt || '') || Date.now()) >= cutoffMs
+  );
+
+  await setStore({ localQueue: prunedQueue, localCards: allCards });
+  return { added, totalQueued: prunedQueue.length, totalCards: allCards.length };
 }
 
 async function runCityScan({ cityIds = ['ahmedabad', 'surat', 'gandhinagar', 'vadodara', 'hashtags'], scrollSteps = 4 } = {}) {
@@ -659,16 +722,35 @@ function inferStacks(text) {
 }
 
 const MANDATORY_HIRING_RX = /\bhiring\b|#(?:hiring|techhiring|contracthiring|hiringnow|wearehiring|nowhiring)\b/i;
+const MANDATORY_TECH_RX =
+  /\b(?:php|laravel|core\s*php|php\s*[78](?:\.\d)?|node\.?js|nodejs|express(?:\.?js)?)\b|#(?:phpdeveloper|phpdevloper|laraveldeveloper|laraveldevloper|phpjobs|phplaravel|phplaraveldeveloper|phplaraveldevlopwer|nodejs|expressjs|nodedeveloper)\b/i;
+const JOB_SEEKER_RX =
+  /\b(?:i\s+am\s+(?:currently\s+)?(?:actively\s+)?(?:looking|searching|seeking)\s+for\s+(?:a\s+)?(?:job|opportunity|opportunities|role|position)|i['’]?m\s+(?:currently\s+)?(?:actively\s+)?(?:looking|searching|seeking)\s+for\s+(?:a\s+)?(?:job|opportunity|role)|i\s+have\s+\d+\+?\s*years?\s+of\s+experience|available\s+to\s+join\s+(?:within|immediately)|immediately\s+available\s+for|open\s+to\s+work|currently\s+unemployed|laid\s+off|lost\s+my\s+job|please\s+(?:help\s+me\s+find|refer\s+me)|if\s+(?:anyone|you)\s+(?:is|are)\s+hiring|seeking\s+(?:my\s+)?next\s+(?:opportunity|role))\b|#(?:opentowork|jobseeker|lookingforjob|openforwork|needajob)\b/i;
+
+function parseGeminiJsonReply(rawReply = '') {
+  const cleaned = String(rawReply || '')
+    .replace(/^```json\s*|^```\s*|```\s*$/gi, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const objMatch = cleaned.match(/\{[\s\S]*\}/);
+    if (!objMatch) throw new Error('Gemini returned invalid JSON');
+    return JSON.parse(objMatch[0]);
+  }
+}
 
 async function summarizeOneItemWithGemini(item, apiKey) {
   const parts = [
     {
-      text: `Extract structured job hiring info from the LinkedIn post text and/or flyer image.
-MANDATORY RULES:
-1. Only set "isHiring": true if the post or flyer image is an active job opening actively hiring developers. Set "isHiring": false for tutorials, courses, events, or self-promotion.
-2. When "isHiring": true, ALWAYS include the exact word "Hiring" in "summary" (e.g., "Company is hiring a PHP/Laravel Developer in Surat...").
+      text: `Extract structured job hiring info from BOTH the LinkedIn post text AND any attached flyer image.
+DEFAULT HIRING CHECKLIST (ALL 4 MUST PASS):
+1. "isEmployerHiring": true ONLY if a company, HR, or recruiter is hiring candidates. Set false if a developer/job-seeker is asking for a job (e.g. "I am looking for a job", "I have 4+ years experience", "#OpenToWork", "refer me").
+2. "isHiring": true ONLY if actively hiring (e.g. "We are hiring", "Hiring", "Vacancy", "Send CV"). Set false for tutorials, courses, or job-seeker posts.
+3. "matchesTargetTech": true ONLY if hiring for PHP, Laravel, or Node.js / Express.
+4. When all pass, ALWAYS include "Hiring" and the stack ("PHP" / "Laravel" / "Node.js") in "summary".
 Return ONLY valid JSON:
-{"isHiring":boolean,"title":string,"company":string,"location":string,"experience":string|null,"salary":string|null,"skills":string[],"emails":string[],"phones":string[],"summary":string,"extractedText":string}`,
+{"isEmployerHiring":boolean,"isHiring":boolean,"matchesTargetTech":boolean,"title":string,"company":string,"location":string,"experience":string|null,"salary":string|null,"skills":string[],"emails":string[],"phones":string[],"summary":string,"extractedText":string}`,
     },
   ];
   if (item.text) parts.push({ text: `Post Text:\n${item.text.slice(0, 2200)}` });
@@ -691,7 +773,7 @@ Return ONLY valid JSON:
       contents: [{ parts }],
       generationConfig: {
         temperature: 0.1,
-        maxOutputTokens: 420,
+        maxOutputTokens: 900,
         responseMimeType: 'application/json',
       },
     }),
@@ -706,8 +788,7 @@ Return ONLY valid JSON:
 
   const json = await res.json();
   const rawReply = json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-  const cleaned = rawReply.replace(/^```json\s*|^```\s*|```\s*$/gi, '').trim();
-  return JSON.parse(cleaned);
+  return parseGeminiJsonReply(rawReply);
 }
 
 async function runLocalGeminiQueue() {
@@ -727,14 +808,25 @@ async function runLocalGeminiQueue() {
 
       const item = { ...localQueue[idx], status: 'processing', error: null };
       localQueue[idx] = item;
-      await setStore({ localQueue });
+      const pendingLeft = localQueue.filter((q) => q.status === 'pending' || q.status === 'processing').length;
+      await setStore({
+        localQueue,
+        summarizeState: { running: true, message: `Summarizing (${pendingLeft} left): ${item.author || 'post'}...` },
+      });
 
       try {
         const parsed = await summarizeOneItemWithGemini(item, geminiApiKey);
-        const combined = `${parsed.title || ''} ${parsed.location || ''} ${parsed.summary || ''} ${parsed.extractedText || ''} ${item.text || ''}`;
+        const combined = `${parsed.title || ''} ${(parsed.skills || []).join(' ')} ${parsed.location || ''} ${parsed.summary || ''} ${parsed.extractedText || ''} ${item.text || ''}`;
         const hasHiringKeyword = MANDATORY_HIRING_RX.test(combined);
+        const hasTargetTech = parsed.matchesTargetTech !== false && MANDATORY_TECH_RX.test(combined);
+        const isJobSeeker = parsed.isEmployerHiring === false || JOB_SEEKER_RX.test(combined);
 
-        if (parsed.isHiring === false || !hasHiringKeyword) {
+        if (isJobSeeker || parsed.isHiring === false || !hasHiringKeyword || !hasTargetTech) {
+          const reason = isJobSeeker
+            ? 'Skipped: job seeker / OpenToWork post (not hiring).'
+            : !hasHiringKeyword
+              ? 'Skipped: mandatory "Hiring" keyword not found.'
+              : 'Skipped: mandatory PHP / Laravel / Node.js keyword not found.';
           const latest = await getStore(['localQueue', 'localCards']);
           const q2 = (latest.localQueue || []).map((q) =>
             q.id === item.id
@@ -743,12 +835,16 @@ async function runLocalGeminiQueue() {
                   status: 'skipped',
                   imageBase64: '',
                   processedAt: new Date().toISOString(),
-                  error: 'Skipped: mandatory "Hiring" keyword not found.',
+                  error: reason,
                 }
               : q
           );
           const cardsNext = (latest.localCards || []).filter((c) => c.id !== item.id);
-          await setStore({ localQueue: q2, localCards: cardsNext });
+          await setStore({
+            localQueue: q2,
+            localCards: cardsNext,
+            summarizeState: { running: true, message: reason },
+          });
           const morePending = q2.some((q) => q.status === 'pending');
           if (!morePending) break;
           await sleep(2500);
@@ -769,6 +865,14 @@ async function runLocalGeminiQueue() {
           id: item.id,
           dedupKey: item.dedupKey,
           fingerprint: item.fingerprint || buildPostFingerprint(item.author, parsed.extractedText || item.text, parsed.emails),
+          contentKeys: buildJobDedupeKeys({
+            author: item.author || parsed.company,
+            company: parsed.company || item.author,
+            rawBody: parsed.extractedText || item.text || parsed.summary || '',
+            emails: parsed.emails || [],
+            city,
+            stacks: inferStacks(combined),
+          }),
           title: parsed.title || 'Hiring: PHP / Laravel Developer',
           company: parsed.company || 'LinkedIn Hiring Post',
           location: parsed.location || city,
@@ -839,12 +943,19 @@ async function runLocalGeminiQueue() {
           await setStore({ localQueue: q2 });
         }
         if (err.status === 429) {
+          await setStore({ summarizeState: { running: true, message: 'Gemini rate limit (429) — waiting 60s...' } });
           await sleep(60000);
+          continue;
+        }
+        // Keep processing remaining queued items even if 1 item failed
+        if (q2.some((q) => q.status === 'pending')) {
+          await sleep(2500);
           continue;
         }
         break;
       }
     }
+    await setStore({ summarizeState: { running: false, message: 'Gemini 1-by-1 summary complete.' } });
     return { ok: true };
   } finally {
     summarizeRunning = false;

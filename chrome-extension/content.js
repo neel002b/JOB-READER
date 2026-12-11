@@ -5,10 +5,13 @@ if (!window.__radarContentLoaded) {
     /\b(php|laravel|core\s*php|php\s*[78](?:\.\d)?|node\.?js|nodejs|express(?:\.?js)?|full[- ]?stack\s*developer|web\s*developer)\b|#(?:phpdeveloper|phpdevloper|laraveldeveloper|laraveldevloper|phpjobs|phplaravel|phplaraveldeveloper|phplaraveldevlopwer|nodejs|expressjs|nodedeveloper|fullstackdeveloper|webdeveloper|php|laravel)\b/i;
 
   const NON_PHP_ONLY_RX =
-    /\b(python|django|flask|java\s+developer|spring\s*boot|\.net|c#|asp\.net|flutter|react\s+native|ios\s+developer|android\s+developer|bde|business\s+development|digital\s+marketing|seo\s+executive|hr\s+executive|telecaller|accountant|graphic\s+designer|ui\/ux)\b/i;
+    /\b(python|django|flask|java\s+developer|spring\s*boot|\.net|c#|asp\.net|flutter|react\s+native|ios\s+developer|android\s+developer|devops|sre|qa\s+engineer|data\s+analyst|angular|bde|business\s+development|digital\s+marketing|seo\s+executive|hr\s+executive|telecaller|accountant|graphic\s+designer|ui\/ux)\b/i;
 
   const MANDATORY_HIRING_RX =
     /\bhiring\b|#(?:hiring|techhiring|contracthiring|hiringnow|wearehiring|nowhiring)\b/i;
+
+  const JOB_SEEKER_RX =
+    /\b(?:i\s+am\s+(?:currently\s+)?(?:actively\s+)?(?:looking|searching|seeking)\s+for\s+(?:a\s+)?(?:job|opportunity|opportunities|role|position)|i['’]?m\s+(?:currently\s+)?(?:actively\s+)?(?:looking|searching|seeking)\s+for\s+(?:a\s+)?(?:job|opportunity|role)|i\s+have\s+\d+\+?\s*years?\s+of\s+experience|available\s+to\s+join\s+(?:within|immediately)|immediately\s+available\s+for|open\s+to\s+work|currently\s+unemployed|laid\s+off|lost\s+my\s+job|please\s+(?:help\s+me\s+find|refer\s+me)|if\s+(?:anyone|you)\s+(?:is|are)\s+hiring|seeking\s+(?:my\s+)?next\s+(?:opportunity|role))\b|#(?:opentowork|jobseeker|lookingforjob|openforwork|needajob)\b/i;
 
   const HASHTAG_RX =
     /#(?:suratjobs|suratjob|ahmedabadjobs|ahmemdabadjobs|gandhinagarjobs|gujaratjobs|vadodarajobs|remotejobs|contracthiring|laraveldeveloper|laraveldevloper|phpdeveloper|phpdevloper|phpjobs|itjobs|hiring|hiringnow|wearehiring|fullstackdeveloper|techhiring|webdeveloper|nodejs|expressjs|nodedeveloper|phplaravel|phplaraveldeveloper)\b/gi;
@@ -410,21 +413,24 @@ if (!window.__radarContentLoaded) {
   }
 
   function evaluatePostMatch(flatText, imageUrl) {
+    if (JOB_SEEKER_RX.test(flatText)) {
+      return { matched: false, reason: 'Skipped (job seeker, not hiring)' };
+    }
     const hasExplicitTargetStack =
-      /\b(?:php|laravel|node\.?js|nodejs|express(?:\.?js)?)\b|#(?:phpdeveloper|phpdevloper|laraveldeveloper|laraveldevloper|phpjobs|phplaravel|nodejs|expressjs|nodedeveloper)/i.test(
+      /\b(?:php|laravel|core\s*php|php\s*[78](?:\.\d)?|node\.?js|nodejs|express(?:\.?js)?)\b|#(?:phpdeveloper|phpdevloper|laraveldeveloper|laraveldevloper|phpjobs|phplaravel|phplaraveldeveloper|phplaraveldevlopwer|nodejs|expressjs|nodedeveloper)/i.test(
         flatText
       );
     const hasNonPhpOnly = NON_PHP_ONLY_RX.test(flatText) && !hasExplicitTargetStack;
-    const hasTech = TECH_MATCH_RX.test(flatText) && !hasNonPhpOnly;
     const hasMandatoryHiring = MANDATORY_HIRING_RX.test(flatText);
 
-    if (hasTech && hasMandatoryHiring) {
-      return { matched: true, reason: 'Hiring + target stack match' };
+    // 1. Best match: text has both Hiring ("We are hiring" / #Hiring) AND PHP/Laravel/Node+Express
+    if (hasExplicitTargetStack && hasMandatoryHiring) {
+      return { matched: true, reason: 'Hiring + PHP/Laravel match' };
     }
 
-    // Pure flyer-image post with nearly empty caption: let Gemini OCR check for mandatory "Hiring"
-    if (imageUrl && flatText.length < 60 && !hasNonPhpOnly) {
-      return { matched: true, reason: 'Flyer image (Gemini OCR checks Hiring)' };
+    // 2. Flyer image post: only when short caption (< 160 chars) and not explicitly non-PHP roles
+    if (imageUrl && !hasNonPhpOnly && flatText.length < 160 && (hasMandatoryHiring || flatText.length < 100)) {
+      return { matched: true, reason: 'Flyer image (Gemini checks Hiring + PHP/Laravel)' };
     }
 
     return {

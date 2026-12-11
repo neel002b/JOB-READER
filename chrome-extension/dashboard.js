@@ -2,6 +2,9 @@ const cardsGrid = document.getElementById('cardsGrid');
 const summaryBar = document.getElementById('summaryBar');
 const searchInput = document.getElementById('searchInput');
 const summarizeMoreBtn = document.getElementById('summarizeMoreBtn');
+const exportBackupBtn = document.getElementById('exportBackupBtn');
+const importBackupBtn = document.getElementById('importBackupBtn');
+const importBackupInput = document.getElementById('importBackupInput');
 const clearAllBtn = document.getElementById('clearAllBtn');
 const expFilterBtn = document.getElementById('expFilterBtn');
 const toggleAppliedBtn = document.getElementById('toggleAppliedBtn');
@@ -34,12 +37,71 @@ function parsePostedAgeMinutes(ageStr = '', fallbackIso = '') {
   return Number.isNaN(ts) ? 100000 : Math.max(0, (Date.now() - ts) / 60000);
 }
 
+const JOB_SEEKER_RX =
+  /\b(?:i\s+am\s+(?:currently\s+)?(?:actively\s+)?(?:looking|searching|seeking)\s+for\s+(?:a\s+)?(?:job|opportunity|opportunities|role|position)|i['’]?m\s+(?:currently\s+)?(?:actively\s+)?(?:looking|searching|seeking)\s+for\s+(?:a\s+)?(?:job|opportunity|role)|i\s+have\s+\d+\+?\s*years?\s+of\s+experience|available\s+to\s+join\s+(?:within|immediately)|immediately\s+available\s+for|open\s+to\s+work|currently\s+unemployed|laid\s+off|lost\s+my\s+job|please\s+(?:help\s+me\s+find|refer\s+me)|if\s+(?:anyone|you)\s+(?:is|are)\s+hiring|seeking\s+(?:my\s+)?next\s+(?:opportunity|role))\b|#(?:opentowork|jobseeker|lookingforjob|openforwork|needajob)\b/i;
+
+function getCardContentKeys(card) {
+  const keys = new Set(card.contentKeys || []);
+  for (const em of card.emails || []) {
+    const clean = String(em).trim().toLowerCase();
+    if (clean) keys.add(`email:${clean}`);
+  }
+  const rawBody = card.extractedText || card.summary || '';
+  const cleanDesc = rawBody
+    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, ' ')
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/#\S+/g, ' ')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+  if (cleanDesc.length >= 30) keys.add(`desc:${cleanDesc.slice(0, 110)}`);
+
+  let orgSlug = '';
+  for (const em of card.emails || []) {
+    const domain = String(em).toLowerCase().split('@')[1] || '';
+    const dName = domain.split('.')[0] || '';
+    if (dName && !/^(gmail|yahoo|outlook|hotmail|proton|icloud|zoho|live)$/i.test(dName)) {
+      orgSlug = dName.replace(/[^a-z0-9]/g, '');
+      break;
+    }
+    const prefixParts = String(em)
+      .toLowerCase()
+      .split('@')[0]
+      .split(/[._-]/)
+      .filter((p) => p.length >= 4 && !/^(hr|jobs|career|careers|info|admin|talent)$/i.test(p));
+    if (prefixParts.length > 1) {
+      orgSlug = prefixParts[prefixParts.length - 1].replace(/[^a-z0-9]/g, '');
+      break;
+    }
+  }
+  if (!orgSlug) {
+    const atMatch = rawBody.match(/\b(?:at|join)\s+([A-Z][A-Za-z0-9]{2,24})\b/);
+    if (atMatch) orgSlug = atMatch[1].toLowerCase();
+  }
+  const stackKey = (card.targetStacks?.[0] || 'php').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const cityKey = String(card.city || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (orgSlug.length >= 3 && stackKey && cityKey) {
+    keys.add(`orgrole:${orgSlug}|${stackKey}|${cityKey}`);
+  }
+  return [...keys];
+}
+
+function isJobSeekerCard(card) {
+  const hay = `${card.title || ''} ${card.summary || ''} ${card.extractedText || ''}`;
+  if (JOB_SEEKER_RX.test(hay)) return true;
+  // Catch candidate profile cards with "X.Y years of ... experience" and no Hiring signal
+  if (/\b\d+(?:\.\d+)?\s+years?\s+of\s+(?:[\w/+.-]+\s+){0,2}experience\b/i.test(hay) && !/\bhiring\b/i.test(hay)) {
+    return true;
+  }
+  return false;
+}
+
 function isCardApplied(card, appliedSet) {
   return (
     card.status === 'Applied' ||
     appliedSet.has(card.id) ||
     (card.dedupKey && appliedSet.has(card.dedupKey)) ||
-    (card.fingerprint && appliedSet.has(card.fingerprint))
+    (card.fingerprint && appliedSet.has(card.fingerprint)) ||
+    getCardContentKeys(card).some((k) => appliedSet.has(k))
   );
 }
 
@@ -93,6 +155,7 @@ async function render() {
 
   const q = searchInput.value.trim().toLowerCase();
   let visible = localCards.filter((c) => {
+    if (isJobSeekerCard(c)) return false;
     if (hideApplied && isCardApplied(c, appliedSet)) return false;
     if (aiPicksMap && !aiPicksMap.has(c.id)) return false;
     if (activeCity !== 'All' && c.city !== activeCity) return false;
@@ -125,6 +188,15 @@ async function render() {
       return fetchB - fetchA;
     });
   }
+
+  // Deduplicate visible cards by email, description, or company+role+city so same job never repeats
+  const seenContent = new Set();
+  visible = visible.filter((c) => {
+    const keys = getCardContentKeys(c);
+    if (keys.some((k) => seenContent.has(k))) return false;
+    keys.forEach((k) => seenContent.add(k));
+    return true;
+  });
 
   if (!visible.length) {
     cardsGrid.innerHTML =
@@ -194,6 +266,7 @@ async function render() {
             id,
             card?.dedupKey,
             card?.fingerprint,
+            ...(card ? getCardContentKeys(card) : []),
             card?.hasDirectPostUrl ? card.postUrl : null,
           ].filter(Boolean)
         ),
@@ -294,6 +367,7 @@ async function runAiFilter() {
 
     const q = searchInput.value.trim().toLowerCase();
     const filteredPool = localCards.filter((c) => {
+      if (isJobSeekerCard(c)) return false;
       if (hideApplied && isCardApplied(c, appliedSet)) return false;
       if (activeCity !== 'All' && c.city !== activeCity) return false;
       if (exp2to4Only && !matches2To4Years(c)) return false;
@@ -330,8 +404,11 @@ async function runAiFilter() {
           aiPromptInput.value.trim() ||
           'Best PHP/Laravel/React/AI roles for 2-4 years experience in Gujarat or Remote';
         const systemText = `You are filtering LinkedIn job cards for Neel Bhalodiya (2.5 yrs PHP, Laravel, Node.js, Express.js, React.js, Inertia.js, MySQL, PostgreSQL, Stripe, OpenAI API; target Ahmedabad, Surat, Gandhinagar, Vadodara, Remote/Contract).
+DEFAULT CHECKLIST:
+- REJECT any job-seeker / #OpenToWork post where a candidate is looking for a job (e.g. "I am looking for a job", "I have 4+ years experience").
+- ONLY pick companies/HRs actively hiring for PHP/Laravel or Node.js/Express (prefer 2-4 years experience).
 Filter request: "${filterPrompt}"
-Select STRICTLY 2 to ${targetCount} BEST matching hiring jobs (or fewer only if fewer candidates exist). Prefer active Hiring posts matching PHP/Laravel or Node.js/Express and 2-4 years experience.
+Select STRICTLY 2 to ${targetCount} BEST matching hiring jobs (or fewer only if fewer candidates exist).
 Return ONLY valid JSON:
 {"picks":[{"id":string,"score":number,"reason":string}]}`;
 
@@ -417,6 +494,66 @@ aiResetBtn.addEventListener('click', () => {
 
 summarizeMoreBtn.addEventListener('click', () => {
   chrome.runtime.sendMessage({ type: 'START_LOCAL_SUMMARIZE' }, () => render());
+});
+
+exportBackupBtn.addEventListener('click', async () => {
+  const { localCards = [], appliedKeys = [] } = await chrome.storage.local.get([
+    'localCards',
+    'appliedKeys',
+  ]);
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    appliedKeys,
+    localCards,
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `job-reader-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+  aiFilterStatus.textContent = `Exported ${localCards.length} card(s) and ${appliedKeys.length} applied key(s).`;
+});
+
+importBackupBtn.addEventListener('click', () => importBackupInput.click());
+
+importBackupInput.addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    const parsed = JSON.parse(await file.text());
+    const incomingCards = Array.isArray(parsed.localCards) ? parsed.localCards : [];
+    const incomingApplied = Array.isArray(parsed.appliedKeys) ? parsed.appliedKeys : [];
+    const { localCards = [], appliedKeys = [] } = await chrome.storage.local.get([
+      'localCards',
+      'appliedKeys',
+    ]);
+
+    const mergedApplied = [...new Set([...appliedKeys, ...incomingApplied].filter(Boolean))];
+    const seen = new Set(
+      localCards.flatMap((c) => [c.id, c.dedupKey, c.fingerprint].filter(Boolean))
+    );
+    const addedCards = [];
+    for (const c of incomingCards) {
+      if (!c?.id) continue;
+      const keys = [c.id, c.dedupKey, c.fingerprint].filter(Boolean);
+      if (keys.some((k) => seen.has(k))) continue;
+      keys.forEach((k) => seen.add(k));
+      addedCards.push(c);
+    }
+
+    await chrome.storage.local.set({
+      localCards: [...addedCards, ...localCards],
+      appliedKeys: mergedApplied,
+    });
+    aiFilterStatus.textContent = `Imported ${addedCards.length} new card(s) and ${mergedApplied.length} total applied key(s).`;
+    render();
+  } catch (err) {
+    aiFilterStatus.textContent = `Import failed: ${err.message}`;
+  } finally {
+    e.target.value = '';
+  }
 });
 
 clearAllBtn.addEventListener('click', async () => {

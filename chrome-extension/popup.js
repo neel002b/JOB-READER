@@ -14,22 +14,26 @@ async function refreshStats() {
     localQueue = [],
     localCards = [],
     scanState = null,
+    summarizeState = null,
     geminiApiKey = '',
   } = await chrome.storage.local.get([
     'localQueue',
     'localCards',
     'scanState',
+    'summarizeState',
     'geminiApiKey',
   ]);
 
   const pending = localQueue.filter((q) => q.status === 'pending').length;
   const processing = localQueue.filter((q) => q.status === 'processing').length;
   const failed = localQueue.filter((q) => q.status === 'failed').length;
+  const skipped = localQueue.filter((q) => q.status === 'skipped').length;
 
   localStats.innerHTML = [
     `<span class="pill">Pending: ${pending}</span>`,
     processing ? `<span class="pill">Processing: ${processing}</span>` : '',
     `<span class="pill">Cards: ${localCards.length}</span>`,
+    skipped ? `<span class="pill">Skipped: ${skipped}</span>` : '',
     failed ? `<span class="pill" style="color:#b91c1c">Failed: ${failed}</span>` : '',
   ]
     .filter(Boolean)
@@ -42,6 +46,10 @@ async function refreshStats() {
   if (scanState?.message) {
     scanStatus.textContent = scanState.message;
     scanStatus.className = `status ${scanState.running ? '' : 'ok'}`.trim();
+  }
+  if (summarizeState?.message) {
+    aiStatus.textContent = summarizeState.message;
+    aiStatus.className = `status ${summarizeState.running ? '' : 'ok'}`.trim();
   }
 }
 
