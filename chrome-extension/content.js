@@ -1,29 +1,13 @@
 if (!window.__radarContentLoaded) {
   window.__radarContentLoaded = true;
 
-  const TECH_MATCH_RX =
-    /\b(php|laravel|core\s*php|php\s*[78](?:\.\d)?|node\.?js|nodejs|express(?:\.?js)?|full[- ]?stack\s*developer|web\s*developer)\b|#(?:phpdeveloper|phpdevloper|laraveldeveloper|laraveldevloper|phpjobs|phplaravel|phplaraveldeveloper|phplaraveldevlopwer|nodejs|expressjs|nodedeveloper|fullstackdeveloper|webdeveloper|php|laravel)\b/i;
-
-  const NON_PHP_ONLY_RX =
-    /\b(python|django|flask|java\s+developer|spring\s*boot|\.net|c#|asp\.net|flutter|react\s+native|ios\s+developer|android\s+developer|devops|sre|qa\s+engineer|data\s+analyst|angular|bde|business\s+development|digital\s+marketing|seo\s+executive|hr\s+executive|telecaller|accountant|graphic\s+designer|ui\/ux)\b/i;
-
-  const MANDATORY_HIRING_RX =
-    /\bhiring\b|#(?:hiring|techhiring|contracthiring|hiringnow|wearehiring|nowhiring)\b/i;
-
-  const JOB_SEEKER_RX =
-    /\b(?:i\s+am\s+(?:currently\s+)?(?:actively\s+)?(?:looking|searching|seeking)\s+for\s+(?:a\s+)?(?:job|opportunity|opportunities|role|position)|i['’]?m\s+(?:currently\s+)?(?:actively\s+)?(?:looking|searching|seeking)\s+for\s+(?:a\s+)?(?:job|opportunity|role)|i\s+have\s+\d+\+?\s*years?\s+of\s+experience|available\s+to\s+join\s+(?:within|immediately)|immediately\s+available\s+for|open\s+to\s+work|currently\s+unemployed|laid\s+off|lost\s+my\s+job|please\s+(?:help\s+me\s+find|refer\s+me)|if\s+(?:anyone|you)\s+(?:is|are)\s+hiring|seeking\s+(?:my\s+)?next\s+(?:opportunity|role))\b|#(?:opentowork|jobseeker|lookingforjob|openforwork|needajob)\b/i;
-
-  const HASHTAG_RX =
-    /#(?:suratjobs|suratjob|ahmedabadjobs|ahmemdabadjobs|gandhinagarjobs|gujaratjobs|vadodarajobs|remotejobs|contracthiring|laraveldeveloper|laraveldevloper|phpdeveloper|phpdevloper|phpjobs|itjobs|hiring|hiringnow|wearehiring|fullstackdeveloper|techhiring|webdeveloper|nodejs|expressjs|nodedeveloper|phplaravel|phplaraveldeveloper)\b/gi;
-
-  const STACK_MATCHERS = [
-    { label: 'PHP', rx: /\bphp\b|#phpdevl?oper|#phpjobs|#phplaravel/i },
-    { label: 'PHP Laravel', rx: /\blaravel\b|#laraveldevl?oper|#phplaravel/i },
-    { label: 'PHP AI', rx: /(?=.*\bphp\b)(?=.*\b(ai|openai|llm|chatgpt|chatbot)\b)/is },
-    { label: 'Laravel AI', rx: /(?=.*\blaravel\b)(?=.*\b(ai|openai|llm|chatgpt|chatbot)\b)/is },
-    { label: 'Laravel React', rx: /(?=.*\blaravel\b)(?=.*\breact(?:\.?js)?\b)/is },
-    { label: 'Node + Express', rx: /\b(?:node\.?js|nodejs|express(?:\.?js)?)\b|#(?:nodejs|expressjs|nodedeveloper)\b/i },
-  ];
+  let sharedPromise = null;
+  async function getShared() {
+    if (!sharedPromise) {
+      sharedPromise = import(chrome.runtime.getURL('shared.js'));
+    }
+    return sharedPromise;
+  }
 
   const POST_URN_RX = /(?:urn:li:(?:activity|ugcPost|share):|activity[-:])(\d{15,22})/;
   const POST_URN_ENCODED_RX = /urn%3Ali%3A(?:activity|ugcPost|share)%3A(\d{15,22})/i;
@@ -31,6 +15,8 @@ if (!window.__radarContentLoaded) {
     /https?:\/\/(?:www\.)?linkedin\.com\/(?:feed\/update\/urn:li:(?:activity|ugcPost|share):\d+[^"'\s\\<]*|posts\/[a-z0-9_-]+-activity-(\d{15,22})[^"'\s\\<]*)/i;
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const randomDelay = (minMs, maxMs) =>
+    sleep(Math.round(minMs + Math.random() * Math.max(0, maxMs - minMs)));
 
   function normalizeText(raw = '') {
     return raw.normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
@@ -54,11 +40,6 @@ if (!window.__radarContentLoaded) {
     return false;
   }
 
-  /**
-   * Count how many independent post cards seem to exist inside `el`.
-   * A true single post card never contains >= 2 independent post control menus
-   * or >= 2 independent Like+Comment reaction toolbars.
-   */
   function estimatePostCountInside(el) {
     const controlMenus = el.querySelectorAll(
       'button[aria-label*="control menu" i], button[aria-label*="More actions" i], button[aria-label*="actions for" i]'
@@ -84,7 +65,7 @@ if (!window.__radarContentLoaded) {
     if (txt.length > 6500) return false;
     if (estimatePostCountInside(el) > 1) return false;
 
-    const hasCardSignals =
+    return (
       /\b\d+\s*[hdwmo]\s*(?:•|\n|$)/i.test(txt) ||
       /\b(1st|2nd|3rd\+?)\b/.test(txt) ||
       Boolean(
@@ -94,15 +75,13 @@ if (!window.__radarContentLoaded) {
       ) ||
       Array.from(el.querySelectorAll('button')).some((b) =>
         /^(Follow|Like|Comment|Repost|Send)$/i.test((b.innerText || '').trim())
-      );
-
-    return hasCardSignals;
+      )
+    );
   }
 
   function splitIfMultiPostWrapper(candidates) {
     const out = [];
     const seen = new Set();
-
     const pushUnique = (el) => {
       if (!el || seen.has(el)) return;
       seen.add(el);
@@ -115,7 +94,6 @@ if (!window.__radarContentLoaded) {
         pushUnique(el);
         continue;
       }
-      // Descend directly into children when an outer wrapper spans multiple posts
       const queue = Array.from(el.children || []);
       let depthGuard = 0;
       while (queue.length && depthGuard < 80) {
@@ -130,14 +108,11 @@ if (!window.__radarContentLoaded) {
       }
     }
 
-    // Never keep an outer node that contains a narrower valid post node in `out`
     return out.filter((el) => !out.some((other) => other !== el && el.contains(other)));
   }
 
   function findFeedContainers() {
     const main = document.querySelector('main') || document.body;
-
-    // Ordered selector tiers — stop at the first tier that returns isolated post cards
     const tiers = [
       () =>
         Array.from(
@@ -148,14 +123,14 @@ if (!window.__radarContentLoaded) {
       () => Array.from(main.querySelectorAll('[role="list"] > [role="listitem"]')),
       () =>
         Array.from(main.querySelectorAll('ul > li')).filter((li) => {
-          // Ignore bullet lists inside an already-contained post body
           const parentList = li.closest('ul');
           if (!parentList) return false;
-          return !parentList.parentElement?.closest('[role="listitem"], [data-view-name="feed-full-update"]') &&
-            looksLikeSinglePostCard(li);
+          return (
+            !parentList.parentElement?.closest('[role="listitem"], [data-view-name="feed-full-update"]') &&
+            looksLikeSinglePostCard(li)
+          );
         }),
       () => {
-        // Tier 4: Find the SDUI list container whose direct children are individual post cards
         const containers = Array.from(main.querySelectorAll('div, section, ul'));
         let bestChildren = [];
         for (const parent of containers) {
@@ -173,9 +148,7 @@ if (!window.__radarContentLoaded) {
       const raw = getTier().filter((el) => !isNoiseContainer(el));
       if (!raw.length) continue;
       const isolated = splitIfMultiPostWrapper(raw).filter(looksLikeSinglePostCard);
-      if (isolated.length > 0) {
-        return isolated;
-      }
+      if (isolated.length > 0) return isolated;
     }
 
     return [];
@@ -183,14 +156,11 @@ if (!window.__radarContentLoaded) {
 
   function decodeTrackingPayloadForUrn(rawValue) {
     if (!rawValue) return null;
-
     const direct = rawValue.match(POST_URN_RX) || rawValue.match(POST_URN_ENCODED_RX);
     if (direct) return direct[1];
-
     const urlHit = rawValue.match(POST_PATH_RX);
     if (urlHit?.[1]) return urlHit[1];
 
-    // LinkedIn SDUI puts UTF-8 JSON byte arrays inside data-view-tracking-scope ("data":[123,34,...])
     const byteArrayMatches = rawValue.matchAll(/"data"\s*:\s*\[([\d,\s]{20,})\]/g);
     for (const m of byteArrayMatches) {
       try {
@@ -203,20 +173,18 @@ if (!window.__radarContentLoaded) {
         const urnHit = decoded.match(POST_URN_RX) || decoded.match(POST_PATH_RX);
         if (urnHit?.[1]) return urnHit[1];
       } catch {
-        // ignore invalid byte arrays
+        // ignore invalid byte array
       }
     }
 
-    // Also try Base64 tokens inside tracking JSON
     const b64Matches = rawValue.matchAll(/["']([A-Za-z0-9+/=_-]{24,})["']/g);
     for (const m of b64Matches) {
       try {
-        const normalized = m[1].replace(/-/g, '+').replace(/_/g, '/');
-        const decoded = atob(normalized);
+        const decoded = atob(m[1].replace(/-/g, '+').replace(/_/g, '/'));
         const urnHit = decoded.match(POST_URN_RX);
         if (urnHit?.[1]) return urnHit[1];
       } catch {
-        // ignore non-base64 tokens
+        // ignore invalid base64
       }
     }
 
@@ -225,7 +193,6 @@ if (!window.__radarContentLoaded) {
 
   function lookupEmbeddedJsonUrn(bodyText) {
     const clean = (bodyText || '').replace(/\s+/g, ' ').trim();
-    // Pick a distinctive phrase from inside THIS single post body so it never matches another card
     const probe = clean.slice(35, 85).replace(/[^\w\s.,#/-]/g, '').trim();
     if (probe.length < 18) return null;
 
@@ -253,7 +220,6 @@ if (!window.__radarContentLoaded) {
   }
 
   function extractPostIdentity(el, bodyText) {
-    // 1. Direct <a href> strictly inside THIS single card
     for (const a of el.querySelectorAll('a[href]')) {
       const href = a.getAttribute('href') || '';
       const fullHref = href.startsWith('/') ? `https://www.linkedin.com${href}` : href;
@@ -278,8 +244,10 @@ if (!window.__radarContentLoaded) {
       }
     }
 
-    // 2. Scan attributes on this card & its descendants (including Base64/byte-array SDUI tracking attributes)
-    const nodes = [el, ...el.querySelectorAll('[data-urn], [data-chameleon-result-urn], [data-view-tracking-scope], [data-id], [id]')];
+    const nodes = [
+      el,
+      ...el.querySelectorAll('[data-urn], [data-chameleon-result-urn], [data-view-tracking-scope], [data-id], [id]'),
+    ];
     for (const node of nodes.slice(0, 60)) {
       for (const attr of node.attributes || []) {
         const id = decodeTrackingPayloadForUrn(attr.value);
@@ -293,7 +261,6 @@ if (!window.__radarContentLoaded) {
       }
     }
 
-    // 3. Scan this card's outerHTML directly
     const htmlUrn = (el.outerHTML || '').match(POST_URN_RX) || (el.outerHTML || '').match(POST_URN_ENCODED_RX);
     if (htmlUrn) {
       return {
@@ -303,13 +270,11 @@ if (!window.__radarContentLoaded) {
       };
     }
 
-    // 4. Scoped lookup inside hydrated <code>/<script> JSON matching a unique phrase from THIS card
     const embedded = lookupEmbeddedJsonUrn(bodyText);
     if (embedded) {
       return { ...embedded, hasDirectPostUrl: true };
     }
 
-    // 5. Fallback before MAIN-world React Fiber & menu inspection in background.js
     return {
       activityId: `dom-${hashText(bodyText.slice(0, 160))}`,
       postUrl: '',
@@ -317,7 +282,7 @@ if (!window.__radarContentLoaded) {
     };
   }
 
-  function extractCleanCardText(el) {
+  function extractCleanCardText(el, hiringRx) {
     const rawLines = normalizeText(el.innerText || '')
       .split(/\r?\n/)
       .map((l) => l.trim())
@@ -327,14 +292,13 @@ if (!window.__radarContentLoaded) {
       /^(?:Like|Comment|Repost|Send|Share|Follow|Following|Connect|More|See\s+more|…more|\.{3}more|Promoted|Feed post|•\s*\d+(?:st|nd|rd|th)\+?|\d+(?:st|nd|rd|th)\+?|\d+\s+comments?|\d+\s+reposts?|\d+)$/i;
 
     const cleanLines = rawLines.filter((line) => !uiChromeRx.test(line));
-
     let author = '';
     let postedAge = '';
     const bodyLines = [];
 
     for (let i = 0; i < cleanLines.length; i += 1) {
       const line = cleanLines[i];
-      if (!author && i === 0 && line.length < 70 && !MANDATORY_HIRING_RX.test(line)) {
+      if (!author && i === 0 && line.length < 70 && !hiringRx.test(line)) {
         author = line.replace(/\s*•.*$/, '').trim();
         continue;
       }
@@ -351,10 +315,9 @@ if (!window.__radarContentLoaded) {
         i <= 3 &&
         author &&
         line.length < 110 &&
-        !MANDATORY_HIRING_RX.test(line) &&
+        !hiringRx.test(line) &&
         (/\|/.test(line) || nextHasTimestamp)
       ) {
-        // Author headline line (e.g., "Human Resources Executive Cypherox Technologies Pvt Ltd")
         continue;
       }
       bodyLines.push(line);
@@ -385,11 +348,30 @@ if (!window.__radarContentLoaded) {
     return '';
   }
 
+  function extractAuthorUrl(el) {
+    for (const a of el.querySelectorAll('a[href*="/in/"], a[href*="/company/"]')) {
+      const href = String(a.href || '').split('?')[0].trim();
+      if (/linkedin\.com\/(?:in|company)\/[^/?#]+/i.test(href)) {
+        return href;
+      }
+    }
+    return '';
+  }
+
   function extractExternalLinks(el) {
     const links = [];
     for (const a of el.querySelectorAll('a[href]')) {
-      const href = a.href || '';
-      if (/lnkd\.in\/|forms\.gle\/|docs\.google\.com\/forms/i.test(href)) {
+      const href = String(a.href || '').trim();
+      if (!/^https?:\/\//i.test(href)) continue;
+      if (
+        /lnkd\.in\/|forms\.gle\/|docs\.google\.com\/forms|typeform\.com|airtable\.com|tally\.so|notion\.site|lever\.co|greenhouse\.io|workable\.com|wellfound\.com|wa\.me\/|api\.whatsapp\.com/i.test(
+          href
+        )
+      ) {
+        links.push(href);
+        continue;
+      }
+      if (!/linkedin\.com/i.test(href) && /(?:career|jobs|apply|hire|join)/i.test(href)) {
         links.push(href);
       }
     }
@@ -412,42 +394,21 @@ if (!window.__radarContentLoaded) {
     if (clicked > 0) await sleep(320);
   }
 
-  function evaluatePostMatch(flatText, imageUrl) {
-    if (JOB_SEEKER_RX.test(flatText)) {
-      return { matched: false, reason: 'Skipped (job seeker, not hiring)' };
-    }
-    const hasExplicitTargetStack =
-      /\b(?:php|laravel|core\s*php|php\s*[78](?:\.\d)?|node\.?js|nodejs|express(?:\.?js)?)\b|#(?:phpdeveloper|phpdevloper|laraveldeveloper|laraveldevloper|phpjobs|phplaravel|phplaraveldeveloper|phplaraveldevlopwer|nodejs|expressjs|nodedeveloper)/i.test(
-        flatText
-      );
-    const hasNonPhpOnly = NON_PHP_ONLY_RX.test(flatText) && !hasExplicitTargetStack;
-    const hasMandatoryHiring = MANDATORY_HIRING_RX.test(flatText);
-
-    // 1. Best match: text has both Hiring ("We are hiring" / #Hiring) AND PHP/Laravel/Node+Express
-    if (hasExplicitTargetStack && hasMandatoryHiring) {
-      return { matched: true, reason: 'Hiring + PHP/Laravel match' };
-    }
-
-    // 2. Flyer image post: only when short caption (< 160 chars) and not explicitly non-PHP roles
-    if (imageUrl && !hasNonPhpOnly && flatText.length < 160 && (hasMandatoryHiring || flatText.length < 100)) {
-      return { matched: true, reason: 'Flyer image (Gemini checks Hiring + PHP/Laravel)' };
-    }
-
-    return {
-      matched: false,
-      reason: !hasMandatoryHiring ? 'Skipped (no "Hiring" keyword)' : 'Skipped (not PHP/Laravel)',
-    };
-  }
-
   async function waitForFeedResults(timeoutMs = 7500) {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
-      if (/No results found/i.test(document.body?.innerText || '')) return false;
+      if (/No results found/i.test(document.body?.innerText || '')) {
+        return { ready: false, isNoResults: true };
+      }
       const found = findFeedContainers();
-      if (found.length > 0) return true;
+      if (found.length > 0) return { ready: true, isNoResults: false };
       await sleep(450);
     }
-    return findFeedContainers().length > 0;
+    const found = findFeedContainers();
+    return {
+      ready: found.length > 0,
+      isNoResults: /No results found/i.test(document.body?.innerText || ''),
+    };
   }
 
   function reportProgress(stepIndex, totalCards, statusText, matchedCount) {
@@ -464,27 +425,55 @@ if (!window.__radarContentLoaded) {
     }
   }
 
-  async function crawlSearchResultsStepByStep({ scrollSteps = 3, maxResults = 10, cityHint = '' } = {}) {
-    // Clear stale markers from earlier scans on this tab
+  async function crawlSearchResultsStepByStep({
+    scrollSteps = 3,
+    maxResults = 15,
+    cityHint = '',
+    profile = null,
+  } = {}) {
+    const shared = await getShared();
     for (const old of document.querySelectorAll('[data-radar-card-idx]')) {
       old.removeAttribute('data-radar-card-idx');
     }
 
-    const hasResults = await waitForFeedResults(7500);
-    if (!hasResults) {
-      return { posts: [], totalChecked: 0, rawContainers: 0 };
+    const stats = {
+      totalChecked: 0,
+      matched: 0,
+      noContainers: 0,
+      jobSeeker: 0,
+      noTech: 0,
+      noHiringSignal: 0,
+      duplicate: 0,
+      noImageOrText: 0,
+      avoidKeyword: 0,
+    };
+
+    const waitRes = await waitForFeedResults(7500);
+    if (!waitRes.ready) {
+      stats.noContainers = waitRes.isNoResults ? 0 : 1;
+      return {
+        posts: [],
+        stats,
+        layoutChanged: !waitRes.isNoResults,
+      };
     }
 
-    // Scroll cleanly until we have loaded up to maxResults isolated cards or finished scrollSteps
     for (let s = 0; s < scrollSteps; s += 1) {
       const current = findFeedContainers();
       if (current.length >= maxResults) break;
       window.scrollBy({ top: Math.round(window.innerHeight * 0.9), behavior: 'smooth' });
-      await sleep(950);
+      await randomDelay(950, 2100);
     }
 
     const allCards = findFeedContainers();
+    if (!allCards.length) {
+      const isNoResults = /No results found/i.test(document.body?.innerText || '');
+      stats.noContainers = isNoResults ? 0 : 1;
+      return { posts: [], stats, layoutChanged: !isNoResults };
+    }
+
     const cardsToCheck = allCards.slice(0, maxResults);
+    stats.totalChecked = cardsToCheck.length;
     const posts = [];
     const seenIds = new Set();
 
@@ -492,34 +481,37 @@ if (!window.__radarContentLoaded) {
       const el = cardsToCheck[i];
       el.setAttribute('data-radar-card-idx', String(i));
 
-      // Scroll smoothly to THIS exact result card so LinkedIn hydrates its full text & media
       try {
         el.scrollIntoView({ behavior: 'smooth', block: 'center' });
       } catch {
         // ignore
       }
-      await sleep(280);
+      await randomDelay(350, 850);
       await expandSingleCardMoreButton(el);
 
-      const { author, postedAge, bodyText, flatText } = extractCleanCardText(el);
+      const { author, postedAge, bodyText, flatText } = extractCleanCardText(el, shared.HIRING_SIGNAL_RX);
       const imageUrl = extractBestImage(el);
-      const check = evaluatePostMatch(flatText, imageUrl);
+      const check = shared.evaluatePostMatch(flatText, Boolean(imageUrl), profile);
 
       if (!check.matched) {
+        if (check.reasonKey && Object.prototype.hasOwnProperty.call(stats, check.reasonKey)) {
+          stats[check.reasonKey] += 1;
+        }
         reportProgress(i + 1, cardsToCheck.length, check.reason, posts.length);
         continue;
       }
 
       const identity = extractPostIdentity(el, flatText);
       if (seenIds.has(identity.activityId)) {
-        reportProgress(i + 1, cardsToCheck.length, 'Duplicate skipped', posts.length);
+        stats.duplicate += 1;
+        reportProgress(i + 1, cardsToCheck.length, 'Skipped (duplicate)', posts.length);
         continue;
       }
       seenIds.add(identity.activityId);
 
-      const hashtags = [...new Set((flatText.match(HASHTAG_RX) || []).map((t) => t.toLowerCase()))];
-      const stacks = STACK_MATCHERS.filter((m) => m.rx.test(flatText)).map((m) => m.label);
+      const hashtags = [...new Set((flatText.match(shared.HASHTAG_RX) || []).map((t) => t.toLowerCase()))];
       const externalLinks = extractExternalLinks(el);
+      stats.matched += 1;
 
       posts.push({
         cardIdx: i,
@@ -528,6 +520,7 @@ if (!window.__radarContentLoaded) {
         hasDirectPostUrl: identity.hasDirectPostUrl,
         searchPageUrl: window.location.href,
         author,
+        authorUrl: extractAuthorUrl(el),
         postedAge,
         externalLinks,
         text: bodyText.slice(0, 2400),
@@ -535,7 +528,7 @@ if (!window.__radarContentLoaded) {
         imageUrl,
         cityHint: cityHint || '',
         hashtags,
-        stacks: stacks.length ? stacks : imageUrl ? ['Flyer Image'] : ['PHP'],
+        stacks: shared.inferStacks(flatText),
         hasImage: Boolean(imageUrl),
         sourceName: author || (cityHint ? `LinkedIn ${cityHint}` : 'LinkedIn Post'),
       });
@@ -549,29 +542,24 @@ if (!window.__radarContentLoaded) {
     }
 
     window.scrollTo({ top: 0, behavior: 'smooth' });
-
-    return {
-      posts,
-      totalChecked: cardsToCheck.length,
-      rawContainers: allCards.length,
-    };
+    return { posts, stats, layoutChanged: false };
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'SCAN_LINKEDIN_POSTS') {
-      const steps = Number(msg.scrollSteps ?? 3);
-      const maxResults = Number(msg.maxResults ?? 10);
       crawlSearchResultsStepByStep({
-        scrollSteps: steps,
-        maxResults,
+        scrollSteps: Number(msg.scrollSteps ?? 3),
+        maxResults: Number(msg.maxResults ?? 15),
         cityHint: msg.cityHint || '',
+        profile: msg.profile || null,
       })
         .then((res) =>
           sendResponse({
             ok: true,
             posts: res.posts,
-            totalChecked: res.totalChecked,
-            rawContainers: res.rawContainers,
+            stats: res.stats,
+            layoutChanged: res.layoutChanged,
+            totalChecked: res.stats.totalChecked,
             pageUrl: window.location.href,
           })
         )

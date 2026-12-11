@@ -1,53 +1,30 @@
-function buildPastWeekSearchUrl(query) {
-  return `https://www.linkedin.com/search/results/content/?keywords=${encodeURIComponent(
-    query
-  )}&origin=CLUSTER_EXPANSION&datePosted=%5B%22past-week%22%5D&sortBy=%5B%22date_posted%22%5D`;
-}
-
-// Follows LinkedIn Boolean precedence: "" -> () -> NOT -> AND -> OR (uppercase operators, <= 4 per query)
-const cityQueries = (city) => [
-  `hiring AND ${city} AND ("PHP developer" OR "Laravel developer" OR "Node.js developer") NOT intern`,
-  `(PHP OR Laravel) AND hiring AND (${city} OR #${city}Jobs) NOT intern`,
-];
-
-export const CITY_SEARCHES = [
-  {
-    id: 'ahmedabad',
-    city: 'Ahmedabad',
-    queries: cityQueries('Ahmedabad'),
-  },
-  {
-    id: 'surat',
-    city: 'Surat',
-    queries: cityQueries('Surat'),
-  },
-  {
-    id: 'gandhinagar',
-    city: 'Gandhinagar',
-    queries: cityQueries('Gandhinagar'),
-  },
-  {
-    id: 'vadodara',
-    city: 'Vadodara',
-    queries: cityQueries('Vadodara'),
-  },
-  {
-    id: 'hashtags',
-    city: 'Hashtags',
-    queries: [
-      'hiring AND remote AND India AND ("PHP developer" OR "Laravel developer") NOT intern',
-      'hiring AND remote AND India AND ("Node.js developer" OR Express) NOT intern',
-    ],
-  },
-];
+import {
+  buildJobDedupeKeys,
+  buildPostFingerprint,
+  buildProfilePromptContext,
+  buildSearchTasksFromProfile,
+  computePostedAtFromAge,
+  extractContactInfo,
+  hasJobDetailsInText,
+  inferStacks,
+  parseExperienceRange,
+  resetStuckProcessingItems,
+  scoreCardLocally,
+} from './shared.js';
 
 const GEMINI_ENDPOINT =
   'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent';
+const QUEUE_ALARM_NAME = 'resumeGeminiQueue';
+const AUTO_SCAN_ALARM_NAME = 'scheduledLinkedInScan';
+const TINY_PNG_ICON =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const randomDelay = (minMs, maxMs) =>
+  sleep(Math.round(minMs + Math.random() * Math.max(0, maxMs - minMs)));
 
 let stopScanRequested = false;
-let summarizeRunning = false;
+let queueStepRunning = false;
 
 async function getStore(keys) {
   return chrome.storage.local.get(keys);
@@ -58,8 +35,9 @@ async function setStore(obj) {
 }
 
 async function clearScanDataOnly() {
+  await chrome.alarms.clear(QUEUE_ALARM_NAME);
   await setStore({
-    storageVersion: 2,
+    storageVersion: 3,
     localCards: [],
     localQueue: [],
     scanState: {
@@ -68,21 +46,91 @@ async function clearScanDataOnly() {
       step: 0,
       totalSteps: 0,
       totalAdded: 0,
-      message: 'Old data cleared. Ready for a clean scan!',
+      layoutChanged: false,
+      message: 'Local cards and queue cleared. Ready for scan!',
+    },
+    summarizeState: {
+      running: false,
+      message: '',
     },
   });
 }
 
-async function ensureCleanStorageV2() {
-  const { storageVersion = 1 } = await getStore(['storageVersion']);
-  if (storageVersion < 2) {
-    await clearScanDataOnly();
+async function syncAutoScanAlarm() {
+  const { autoScanConfig = { enabled: false, intervalMinutes: 480 } } = await getStore(['autoScanConfig']);
+  await chrome.alarms.clear(AUTO_SCAN_ALARM_NAME);
+  if (autoScanConfig?.enabled) {
+    const mins = Math.max(180, Math.min(720, Number(autoScanConfig.intervalMinutes) || 480));
+    chrome.alarms.create(AUTO_SCAN_ALARM_NAME, {
+      delayInMinutes: mins,
+      periodInMinutes: mins,
+    });
   }
 }
 
-ensureCleanStorageV2().catch(() => {});
+async function updateBadgeAndNotify(newHighCandidates = []) {
+  try {
+    const { localCards = [] } = await getStore(['localCards']);
+    const activeHigh = localCards.filter(
+      (c) => !['applied', 'Applied', 'skipped'].includes(c.status) && (Number(c.matchScore) || 0) >= 70
+    );
+    await chrome.action?.setBadgeBackgroundColor?.({ color: '#059669' });
+    await chrome.action?.setBadgeText?.({ text: activeHigh.length > 0 ? String(activeHigh.length) : '' });
+
+    const newHigh = (newHighCandidates || [])
+      .filter((c) => !['applied', 'Applied', 'skipped'].includes(c.status) && (Number(c.matchScore) || 0) >= 70)
+      .sort((a, b) => (Number(b.matchScore) || 0) - (Number(a.matchScore) || 0));
+
+    if (newHigh.length > 0 && chrome.notifications?.create) {
+      const top = newHigh[0];
+      chrome.notifications.create(`job-radar-${Date.now()}`, {
+        type: 'basic',
+        iconUrl: TINY_PNG_ICON,
+        title: `${newHigh.length} High-Match Job(s) Found`,
+        message: `${top.title || 'Developer'} at ${top.company || 'Company'} (${top.matchScore}%)`,
+        priority: 1,
+      });
+    }
+  } catch {
+    // ignore badge/notification permission errors
+  }
+}
+
+async function initializeServiceWorkerState() {
+  const { storageVersion = 1, localQueue = [], geminiApiKey = '' } = await getStore([
+    'storageVersion',
+    'localQueue',
+    'geminiApiKey',
+  ]);
+  if (storageVersion < 2) {
+    await clearScanDataOnly();
+    return;
+  }
+  const { nextQueue, changed } = resetStuckProcessingItems(localQueue);
+  if (changed) {
+    await setStore({ localQueue: nextQueue });
+  }
+  if (geminiApiKey && nextQueue.some((q) => q.status === 'pending')) {
+    chrome.alarms.create(QUEUE_ALARM_NAME, { delayInMinutes: 0.08 });
+  }
+  await syncAutoScanAlarm();
+  await updateBadgeAndNotify([]);
+}
+
+initializeServiceWorkerState().catch(() => {});
 chrome.runtime.onInstalled.addListener(() => {
-  ensureCleanStorageV2().catch(() => {});
+  initializeServiceWorkerState().catch(() => {});
+});
+chrome.runtime.onStartup?.addListener(() => {
+  initializeServiceWorkerState().catch(() => {});
+});
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm?.name === QUEUE_ALARM_NAME) {
+    processQueueStep().catch(() => {});
+  } else if (alarm?.name === AUTO_SCAN_ALARM_NAME) {
+    runCityScan({ datePosted: 'past-24h', scrollSteps: 3 }).catch(() => {});
+  }
 });
 
 async function fetchImageBase64(imageUrl) {
@@ -93,7 +141,7 @@ async function fetchImageBase64(imageUrl) {
     const contentType = res.headers.get('content-type') || 'image/jpeg';
     if (!contentType.startsWith('image/')) return null;
     const buf = await res.arrayBuffer();
-    if (buf.byteLength > 3.5 * 1024 * 1024) return null;
+    if (buf.byteLength > 2.5 * 1024 * 1024) return null;
 
     const bytes = new Uint8Array(buf);
     let binary = '';
@@ -101,8 +149,10 @@ async function fetchImageBase64(imageUrl) {
     for (let i = 0; i < bytes.length; i += chunkSize) {
       binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
     }
+    const base64 = btoa(binary);
+    if (base64.length > 3_400_000) return null;
     return {
-      imageBase64: btoa(binary),
+      imageBase64: base64,
       imageMimeType: contentType.split(';')[0],
     };
   } catch {
@@ -143,71 +193,14 @@ function buildTargetedFallbackUrl(post, cityHint) {
     .filter((w) => w.length > 2)
     .slice(0, 6)
     .join(' ');
-  const q = [post.author ? `"${post.author}"` : '', snippet || `PHP Laravel Hiring ${cityHint || ''}`]
+  const q = [post.author ? `"${post.author}"` : '', snippet || `Hiring ${cityHint || ''}`]
     .filter(Boolean)
     .join(' ')
     .trim();
   return `https://www.linkedin.com/search/results/content/?keywords=${encodeURIComponent(q)}&datePosted=%5B%22past-week%22%5D&sortBy=%5B%22date_posted%22%5D`;
 }
 
-function extractCompanyDomainSlug(company = '', rawBody = '', emails = []) {
-  const emailList = emails || [];
-  for (const em of emailList) {
-    const domain = String(em).toLowerCase().split('@')[1] || '';
-    const domainName = domain.split('.')[0] || '';
-    if (domainName && !/^(gmail|yahoo|outlook|hotmail|proton|icloud|zoho|live)$/i.test(domainName)) {
-      return domainName.replace(/[^a-z0-9]/g, '');
-    }
-    const localPrefix = String(em).toLowerCase().split('@')[0] || '';
-    const parts = localPrefix.split(/[._-]/).filter((p) => p.length >= 4 && !/^(hr|jobs|career|careers|info|admin|talent)$/i.test(p));
-    if (parts.length > 1) return parts[parts.length - 1].replace(/[^a-z0-9]/g, '');
-  }
-  const atMatch = String(rawBody || '').match(/\b(?:at|join)\s+([A-Z][A-Za-z0-9]{2,24})\b/);
-  if (atMatch) return atMatch[1].toLowerCase();
-  return String(company || '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '')
-    .slice(0, 20);
-}
-
-function buildJobDedupeKeys({ author = '', company = '', rawBody = '', emails = [], city = '', stacks = [] }) {
-  const keys = [];
-  for (const em of emails || []) {
-    const clean = String(em).trim().toLowerCase();
-    if (clean) keys.push(`email:${clean}`);
-  }
-  const cleanDesc = String(rawBody || '')
-    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, ' ')
-    .replace(/https?:\/\/\S+/g, ' ')
-    .replace(/#\S+/g, ' ')
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '');
-  if (cleanDesc.length >= 30) {
-    keys.push(`desc:${cleanDesc.slice(0, 110)}`);
-  }
-  const orgSlug = extractCompanyDomainSlug(company || author, rawBody, emails);
-  const stackKey = (stacks?.[0] || 'php').toLowerCase().replace(/[^a-z0-9]/g, '');
-  const cityKey = String(city || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-  if (orgSlug.length >= 3 && stackKey && cityKey) {
-    keys.push(`orgrole:${orgSlug}|${stackKey}|${cityKey}`);
-  }
-  return [...new Set(keys)];
-}
-
-function buildPostFingerprint(author = '', rawBody = '', emails = []) {
-  const normAuthor = String(author || '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '')
-    .slice(0, 32);
-  const normBody = String(rawBody || '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '')
-    .slice(0, 96);
-  const firstEmail = (emails?.[0] || '').toLowerCase();
-  return `fp-${normAuthor}|${firstEmail}|${normBody}`;
-}
-
-function buildPreliminaryCard(post, cityHint) {
+function buildPreliminaryCard(post, cityHint, profile = null, nowMs = Date.now()) {
   const rawBody = post.text || post.flatText || '';
   const combined = `${rawBody} ${post.author || ''} ${cityHint || ''}`;
   const emails = [
@@ -218,53 +211,73 @@ function buildPreliminaryCard(post, cityHint) {
     cityHint ||
     (combined.match(/\b(Ahmedabad|Surat|Gandhinagar|Vadodara|Gujarat|Remote)\b/i)?.[0] ||
       (/#remotejobs/i.test(combined) ? 'Remote' : 'LinkedIn Post'));
+
   const firstLine = rawBody
     .split(/\r?\n|(?:\.\s+)/)
     .map((s) => s.trim())
     .find((s) => s.length > 10 && !/^Follow$/i.test(s));
-  const title = firstLine ? firstLine.slice(0, 95) : `${(post.stacks || ['PHP']).join(' / ')} Hiring Post`;
+  const title = firstLine ? firstLine.slice(0, 95) : `${(post.stacks || ['Developer']).join(' / ')} Opportunity`;
 
   const hasDirectPostUrl = Boolean(post.hasDirectPostUrl && isDirectLinkedInPostUrl(post.postUrl));
   const postLink = hasDirectPostUrl ? post.postUrl : buildTargetedFallbackUrl(post, city);
-  const applyLink = post.externalLinks?.[0] || postLink || (emails[0] ? `mailto:${emails[0]}` : 'https://www.linkedin.com');
+  const applyLink =
+    post.externalLinks?.[0] || postLink || (emails[0] ? `mailto:${emails[0]}` : 'https://www.linkedin.com');
   const cleanId = String(post.activityId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+
+  const { experienceMin, experienceMax } = parseExperienceRange(combined);
+  const expDisplay =
+    experienceMin !== null
+      ? `${experienceMin}${experienceMax !== null ? `–${experienceMax}` : '+'} yrs`
+      : null;
+
   const fingerprint = buildPostFingerprint(post.author || '', rawBody, emails);
   const targetStacks = inferStacks(combined);
   const contentKeys = buildJobDedupeKeys({
     author: post.author || '',
     company: post.sourceName || '',
+    title,
     rawBody,
     emails,
     city,
-    stacks: targetStacks,
+    experienceMin,
+    experienceMax,
   });
 
-  return {
+  const postedAt = computePostedAtFromAge(post.postedAge || '', nowMs);
+  const contact = extractContactInfo(
+    rawBody,
+    post.externalLinks || [],
+    post.author || '',
+    post.authorUrl || ''
+  );
+  const preliminaryCard = {
     id: `post-${cleanId}`,
     dedupKey: hasDirectPostUrl ? postLink : `text-${cleanId}`,
     fingerprint,
     contentKeys,
     title,
+    author: post.author || '',
+    authorUrl: post.authorUrl || '',
     company: post.author || post.sourceName || `LinkedIn (${city})`,
     postedAge: post.postedAge || '',
+    postedAt,
+    fetchedAt: new Date(nowMs).toISOString(),
     location: city,
     city,
-    experience: combined.match(/(\d+\s*[-–to]+\s*\d+\s*years?|\d+\+?\s*years?)/i)?.[0] || null,
-    salary: null,
-    skills: post.stacks || ['PHP'],
-    targetStacks: inferStacks(combined),
+    workMode: /\bremote\b/i.test(combined) ? 'Remote' : /\bhybrid\b/i.test(combined) ? 'Hybrid' : 'Onsite',
+    experience: expDisplay,
+    experienceMin,
+    experienceMax,
+    requiredSkills: post.stacks || targetStacks,
+    niceToHaveSkills: [],
+    skills: post.stacks || targetStacks,
+    targetStacks,
     hashtags: post.hashtags || [],
-    emails,
-    phones: [],
-    summary: (rawBody || 'Attached hiring image — summarizing with Gemini...').slice(0, 550),
+    emails: contact.emails.length ? contact.emails : emails,
+    phones: contact.phones,
+    contact,
+    summary: (rawBody || 'Attached hiring image — pending Gemini summary...').slice(0, 550),
     extractedText: rawBody,
-    description: [
-      rawBody || 'Attached hiring flyer image.',
-      emails.length ? `\nEmail: ${emails.join(', ')}` : null,
-      post.externalLinks?.length ? `\nDirect Links: ${post.externalLinks.join(', ')}` : null,
-    ]
-      .filter(Boolean)
-      .join('\n'),
     excerpt: rawBody.slice(0, 220),
     postUrl: postLink,
     hasDirectPostUrl,
@@ -272,11 +285,19 @@ function buildPreliminaryCard(post, cityHint) {
     hasImage: Boolean(post.imageUrl),
     source: post.hasImage ? 'LinkedIn Post (Image + Text)' : 'LinkedIn Post',
     sourceType: 'live',
-    postedAt: new Date().toISOString(),
     status: 'new',
+    followUpDate: null,
     isHiring: true,
     aiSummarized: false,
+    matchScore: 0,
+    matchReasons: [],
+    missingSkills: [],
   };
+
+  const localScore = scoreCardLocally(preliminaryCard, '', profile);
+  preliminaryCard.matchScore = localScore.score;
+  preliminaryCard.matchReasons = localScore.reason ? [localScore.reason] : [];
+  return preliminaryCard;
 }
 
 async function resolveMissingPostUrlsInMainWorld(tabId, posts) {
@@ -342,7 +363,6 @@ async function resolveMissingPostUrlsInMainWorld(tabId, posts) {
         function scanCardReactTree(cardEl) {
           const found = new Map();
           const nodes = [cardEl, ...cardEl.querySelectorAll('*')].slice(0, 90);
-
           for (const node of nodes) {
             for (const key of Object.keys(node)) {
               if (!key.startsWith('__reactProps$') && !key.startsWith('__reactFiber$')) continue;
@@ -352,13 +372,11 @@ async function resolveMissingPostUrlsInMainWorld(tabId, posts) {
             }
             if (found.size >= 1) break;
           }
-
           if (found.size >= 1) {
             const [[activityId, postUrl]] = [...found.entries()];
             return { activityId, postUrl };
           }
 
-          // Walk up at most 5 React parent fibers strictly owning this single card
           const fiberKey = Object.keys(cardEl).find((k) => k.startsWith('__reactFiber$'));
           let fiber = fiberKey ? cardEl[fiberKey] : null;
           for (let step = 0; step < 5 && fiber; step += 1) {
@@ -386,18 +404,16 @@ async function resolveMissingPostUrlsInMainWorld(tabId, posts) {
             'button[aria-label*="control menu" i], button[aria-label*="More actions" i], button[aria-label*="actions for" i], button[aria-label*="open menu" i], button[aria-label*="options" i], button[aria-label="More"]'
           );
           if (explicit) return explicit;
-
           const cardTop = cardEl.getBoundingClientRect().top;
           for (const btn of cardEl.querySelectorAll('button')) {
             const rect = btn.getBoundingClientRect();
             if (rect.top - cardTop > 130) continue;
             const hasOverflowSvg =
-              btn.querySelector('svg[id*="overflow" i], svg[data-test-icon*="overflow" i], svg[data-test-icon*="ellipsis" i]') ||
-              btn.querySelectorAll('circle').length === 3;
+              btn.querySelector(
+                'svg[id*="overflow" i], svg[data-test-icon*="overflow" i], svg[data-test-icon*="ellipsis" i]'
+              ) || btn.querySelectorAll('circle').length === 3;
             const label = (btn.innerText || btn.getAttribute('aria-label') || '').trim();
-            if (hasOverflowSvg || /^[•.…]{3}$/.test(label)) {
-              return btn;
-            }
+            if (hasOverflowSvg || /^[•.…]{3}$/.test(label)) return btn;
           }
           return null;
         }
@@ -435,7 +451,7 @@ async function resolveMissingPostUrlsInMainWorld(tabId, posts) {
               return { activityId, postUrl };
             }
 
-            // Click "Copy link to post" while intercepting navigator.clipboard.writeText in-memory (no clipboard overwrite)
+            // Fallback: temporarily intercept writeText and restore exact original descriptor
             const copyCandidates = Array.from(
               document.querySelectorAll(
                 '[role="menuitem"], [role="option"], .artdeco-dropdown__item, li button, div[role="button"]'
@@ -445,9 +461,11 @@ async function resolveMissingPostUrlsInMainWorld(tabId, posts) {
             if (copyCandidates.length) {
               let capturedUrl = '';
               const origClipboard = navigator.clipboard;
-              const origWriteText = origClipboard?.writeText;
+              const prevOwnDescriptor = origClipboard
+                ? Object.getOwnPropertyDescriptor(origClipboard, 'writeText')
+                : null;
               try {
-                if (origClipboard && typeof origWriteText === 'function') {
+                if (origClipboard && typeof origClipboard.writeText === 'function') {
                   Object.defineProperty(origClipboard, 'writeText', {
                     configurable: true,
                     writable: true,
@@ -461,7 +479,11 @@ async function resolveMissingPostUrlsInMainWorld(tabId, posts) {
               } finally {
                 if (origClipboard) {
                   try {
-                    delete origClipboard.writeText;
+                    if (prevOwnDescriptor) {
+                      Object.defineProperty(origClipboard, 'writeText', prevOwnDescriptor);
+                    } else {
+                      delete origClipboard.writeText;
+                    }
                   } catch {
                     // ignore restore error
                   }
@@ -491,13 +513,11 @@ async function resolveMissingPostUrlsInMainWorld(tabId, posts) {
           const cardEl = document.querySelector(`[data-radar-card-idx="${idx}"]`);
           if (!cardEl) continue;
 
-          let hit = scanCardReactTree(cardEl);
+          const hit = scanCardReactTree(cardEl);
           if (hit) {
             resolvedByIdx[idx] = hit;
             continue;
           }
-
-          // Layer 4 fallback: inspect card overflow menu ("•••") / "Copy link to post" in memory
           const menuHit = await resolveViaCopyLinkMenu(cardEl);
           if (menuHit) {
             resolvedByIdx[idx] = menuHit;
@@ -524,10 +544,11 @@ async function resolveMissingPostUrlsInMainWorld(tabId, posts) {
 }
 
 async function savePostsLocally(posts, cityHint) {
-  const { localQueue = [], localCards = [], appliedKeys = [] } = await getStore([
+  const { localQueue = [], localCards = [], appliedKeys = [], profile = null } = await getStore([
     'localQueue',
     'localCards',
     'appliedKeys',
+    'profile',
   ]);
   const seen = new Set([
     ...appliedKeys,
@@ -541,10 +562,12 @@ async function savePostsLocally(posts, cityHint) {
         ...buildJobDedupeKeys({
           author: c.company,
           company: c.company,
+          title: c.title,
           rawBody: c.extractedText || c.summary || '',
           emails: c.emails || [],
           city: c.city,
-          stacks: c.targetStacks || [],
+          experienceMin: c.experienceMin ?? null,
+          experienceMax: c.experienceMax ?? null,
         }),
         c.hasDirectPostUrl ? c.postUrl : null,
       ].filter(Boolean)
@@ -552,6 +575,7 @@ async function savePostsLocally(posts, cityHint) {
   ]);
 
   let added = 0;
+  let duplicate = 0;
   const nextQueue = [...localQueue];
   const nextCards = [...localCards];
   const batchBaseMs = Date.now();
@@ -559,7 +583,8 @@ async function savePostsLocally(posts, cityHint) {
 
   for (let i = 0; i < posts.length; i += 1) {
     const post = posts[i];
-    const prelimCard = buildPreliminaryCard(post, cityHint);
+    const nowMs = batchBaseMs + (posts.length - i);
+    const prelimCard = buildPreliminaryCard(post, cityHint, profile, nowMs);
     const dedupKeys = [
       prelimCard.dedupKey,
       prelimCard.id,
@@ -567,16 +592,19 @@ async function savePostsLocally(posts, cityHint) {
       ...(prelimCard.contentKeys || []),
       prelimCard.hasDirectPostUrl ? prelimCard.postUrl : null,
     ].filter(Boolean);
-    if (dedupKeys.some((k) => seen.has(k))) continue;
+    if (dedupKeys.some((k) => seen.has(k))) {
+      duplicate += 1;
+      continue;
+    }
     dedupKeys.forEach((k) => seen.add(k));
 
-    const fetchedAt = new Date(batchBaseMs + (posts.length - i)).toISOString();
-    prelimCard.fetchedAt = fetchedAt;
-    prelimCard.postedAt = fetchedAt;
     newlyAddedCards.push(prelimCard);
 
-    // Queue for 1-by-1 Gemini Flash refinement (reads flyer image + full summary)
-    const img = post.imageUrl ? await fetchImageBase64(post.imageUrl) : null;
+    // Download/base64 image ONLY if text is short (<120 chars) or lacks job details
+    const rawText = String(post.text || '').trim();
+    const needsImageOcr = Boolean(post.imageUrl) && (rawText.length < 120 || !hasJobDetailsInText(rawText));
+    const img = needsImageOcr ? await fetchImageBase64(post.imageUrl) : null;
+
     nextQueue.push({
       id: prelimCard.id,
       activityId: post.activityId,
@@ -589,17 +617,18 @@ async function savePostsLocally(posts, cityHint) {
       cityHint: prelimCard.city,
       author: post.author || '',
       postedAge: post.postedAge || '',
+      postedAt: prelimCard.postedAt,
       text: post.text || '',
-      imageUrl: post.imageUrl || '',
+      imageUrl: needsImageOcr ? post.imageUrl || '' : '',
       imageBase64: img?.imageBase64 || '',
       imageMimeType: img?.imageMimeType || 'image/jpeg',
       hasImage: Boolean(post.imageUrl),
       hashtags: post.hashtags || [],
-      stacks: post.stacks || ['PHP'],
+      stacks: post.stacks || ['Full Stack'],
       status: 'pending',
       error: null,
-      fetchedAt,
-      createdAt: fetchedAt,
+      fetchedAt: prelimCard.fetchedAt,
+      createdAt: prelimCard.fetchedAt,
     });
     added += 1;
   }
@@ -613,19 +642,75 @@ async function savePostsLocally(posts, cityHint) {
   );
 
   await setStore({ localQueue: prunedQueue, localCards: allCards });
-  return { added, totalQueued: prunedQueue.length, totalCards: allCards.length };
+  return {
+    added,
+    duplicate,
+    totalQueued: prunedQueue.length,
+    totalCards: allCards.length,
+  };
 }
 
-async function runCityScan({ cityIds = ['ahmedabad', 'surat', 'gandhinagar', 'vadodara', 'hashtags'], scrollSteps = 4 } = {}) {
-  stopScanRequested = false;
-  const selectedCities = CITY_SEARCHES.filter((c) => cityIds.includes(c.id));
-  if (!selectedCities.length) return { ok: false, error: 'No valid cities selected.' };
+function formatDiagnosticsSummary(aggStats, added) {
+  const parts = [`${aggStats.matched} matched`];
+  if (aggStats.noTech) parts.push(`${aggStats.noTech} no tech`);
+  if (aggStats.jobSeeker) parts.push(`${aggStats.jobSeeker} job seeker`);
+  if (aggStats.noHiringSignal) parts.push(`${aggStats.noHiringSignal} no hiring`);
+  if (aggStats.duplicate) parts.push(`${aggStats.duplicate} duplicate`);
+  if (aggStats.avoidKeyword) parts.push(`${aggStats.avoidKeyword} avoided`);
+  return `Checked ${aggStats.totalChecked}: ${parts.join(', ')} (${added} new saved)`;
+}
 
-  const tasks = [];
-  for (const c of selectedCities) {
-    for (const query of c.queries) {
-      tasks.push({ city: c.city, query, url: buildPastWeekSearchUrl(query) });
-    }
+function mergeStats(target, src = {}, extraDup = 0) {
+  for (const k of [
+    'totalChecked',
+    'matched',
+    'noContainers',
+    'jobSeeker',
+    'noTech',
+    'noHiringSignal',
+    'duplicate',
+    'noImageOrText',
+    'avoidKeyword',
+  ]) {
+    target[k] = (target[k] || 0) + (src[k] || 0);
+  }
+  target.duplicate += extraDup;
+}
+
+async function getDailyUsageState() {
+  const today = new Date().toISOString().slice(0, 10);
+  const { dailyScanCap = 25, dailyScanUsage = { date: today, count: 0 } } = await getStore([
+    'dailyScanCap',
+    'dailyScanUsage',
+  ]);
+  const count = dailyScanUsage?.date === today ? dailyScanUsage.count || 0 : 0;
+  return { today, cap: Number(dailyScanCap) || 25, count };
+}
+
+async function incrementDailyUsage() {
+  const { today, count } = await getDailyUsageState();
+  const next = { date: today, count: count + 1 };
+  await setStore({ dailyScanUsage: next });
+  return next.count;
+}
+
+async function runCityScan({ cityIds = null, scrollSteps = 3 } = {}) {
+  stopScanRequested = false;
+  const { profile = null } = await getStore(['profile']);
+  const allTasks = buildSearchTasksFromProfile(profile);
+  const tasks = Array.isArray(cityIds) && cityIds.length
+    ? allTasks.filter((t) => cityIds.includes(t.id))
+    : allTasks;
+
+  if (!tasks.length) {
+    return { ok: false, error: 'No search queries matched the selected city/profile.' };
+  }
+
+  const usageBefore = await getDailyUsageState();
+  if (usageBefore.count >= usageBefore.cap) {
+    const msg = `Daily scan cap reached (${usageBefore.count}/${usageBefore.cap}). Raise cap in popup to continue.`;
+    await setStore({ scanState: { running: false, message: msg } });
+    return { ok: false, error: msg };
   }
 
   let [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -636,11 +721,34 @@ async function runCityScan({ cityIds = ['ahmedabad', 'surat', 'gandhinagar', 'va
   }
 
   let totalAdded = 0;
+  let anyLayoutChanged = false;
+  const aggStats = {
+    totalChecked: 0,
+    matched: 0,
+    noContainers: 0,
+    jobSeeker: 0,
+    noTech: 0,
+    noHiringSignal: 0,
+    duplicate: 0,
+    noImageOrText: 0,
+    avoidKeyword: 0,
+  };
 
   for (let i = 0; i < tasks.length; i += 1) {
     if (stopScanRequested) break;
-    const task = tasks[i];
+    const usage = await getDailyUsageState();
+    if (usage.count >= usage.cap) {
+      await setStore({
+        scanState: {
+          running: false,
+          totalAdded,
+          message: `Paused at daily cap (${usage.count}/${usage.cap}). ${formatDiagnosticsSummary(aggStats, totalAdded)}`,
+        },
+      });
+      break;
+    }
 
+    const task = tasks[i];
     await setStore({
       scanState: {
         running: true,
@@ -648,13 +756,14 @@ async function runCityScan({ cityIds = ['ahmedabad', 'surat', 'gandhinagar', 'va
         step: i + 1,
         totalSteps: tasks.length,
         totalAdded,
-        message: `Searching "${task.query}" (${i + 1}/${tasks.length})...`,
+        message: `[${task.city}] (${i + 1}/${tasks.length}) Searching...`,
       },
     });
 
     await chrome.tabs.update(tabId, { url: task.url });
     await waitForTabComplete(tabId, 20000);
-    await sleep(2200);
+    await randomDelay(1800, 3500);
+    await incrementDailyUsage();
 
     const tabInfo = await chrome.tabs.get(tabId);
     if (/linkedin\.com\/(?:uas\/login|checkpoint)/i.test(tabInfo.url || '')) {
@@ -665,7 +774,7 @@ async function runCityScan({ cityIds = ['ahmedabad', 'surat', 'gandhinagar', 'va
           step: i + 1,
           totalSteps: tasks.length,
           totalAdded,
-          message: 'LinkedIn sign-in required in Chrome. Sign in and click Scan again.',
+          message: 'LinkedIn sign-in / checkpoint required. Sign in and scan again.',
         },
       });
       return { ok: false, needsLinkedInLogin: true };
@@ -675,18 +784,28 @@ async function runCityScan({ cityIds = ['ahmedabad', 'surat', 'gandhinagar', 'va
     const scanRes = await chrome.tabs.sendMessage(tabId, {
       type: 'SCAN_LINKEDIN_POSTS',
       scrollSteps,
-      maxResults: 10,
-      cityHint: task.city === 'Hashtags' ? '' : task.city,
+      maxResults: 15,
+      cityHint: task.city === 'Remote' ? 'Remote' : task.city,
+      profile,
     });
 
+    if (scanRes?.layoutChanged) anyLayoutChanged = true;
     if (scanRes?.ok && Array.isArray(scanRes.posts)) {
       const resolvedPosts = await resolveMissingPostUrlsInMainWorld(tabId, scanRes.posts);
-      const saved = await savePostsLocally(resolvedPosts, task.city === 'Hashtags' ? '' : task.city);
+      const saved = await savePostsLocally(resolvedPosts, task.city === 'Remote' ? 'Remote' : task.city);
       totalAdded += saved.added;
+      mergeStats(aggStats, scanRes.stats, saved.duplicate);
+    } else if (scanRes?.stats) {
+      mergeStats(aggStats, scanRes.stats, 0);
     }
 
-    if (i + 1 < tasks.length) await sleep(1200);
+    if (i + 1 < tasks.length) await randomDelay(1500, 4000);
   }
+
+  const finalMessage =
+    aggStats.totalChecked === 0 && anyLayoutChanged
+      ? 'LinkedIn layout may have changed — 0 post containers found.'
+      : formatDiagnosticsSummary(aggStats, totalAdded);
 
   await setStore({
     scanState: {
@@ -695,37 +814,18 @@ async function runCityScan({ cityIds = ['ahmedabad', 'surat', 'gandhinagar', 'va
       step: tasks.length,
       totalSteps: tasks.length,
       totalAdded,
-      message: `Done! Saved ${totalAdded} new post(s) locally in Chrome storage.`,
+      layoutChanged: aggStats.totalChecked === 0 && anyLayoutChanged,
+      message: finalMessage,
     },
   });
 
-  // Start 1-by-1 local Gemini summarization automatically if API key is configured
   const { geminiApiKey } = await getStore(['geminiApiKey']);
   if (geminiApiKey && totalAdded > 0) {
-    runLocalGeminiQueue().catch(() => {});
+    chrome.alarms.create(QUEUE_ALARM_NAME, { delayInMinutes: 0.05 });
   }
 
-  return { ok: true, totalAdded };
+  return { ok: true, totalAdded, message: finalMessage };
 }
-
-function inferStacks(text) {
-  const out = [];
-  if (/\bphp\b|#phpdevl?oper|#phpjobs|#phplaravel/i.test(text)) out.push('PHP');
-  if (/\blaravel\b|#laraveldevl?oper|#phplaravel/i.test(text)) out.push('PHP Laravel');
-  if (/\bphp\b/i.test(text) && /\b(ai|openai|llm|chatgpt)\b/i.test(text)) out.push('PHP AI');
-  if (/\blaravel\b/i.test(text) && /\b(ai|openai|llm|chatgpt)\b/i.test(text)) out.push('Laravel AI');
-  if (/\blaravel\b/i.test(text) && /\breact(?:\.?js)?\b/i.test(text)) out.push('Laravel React');
-  if (/\b(?:node\.?js|nodejs|express(?:\.?js)?)\b|#(?:nodejs|expressjs|nodedeveloper)\b/i.test(text)) {
-    out.push('Node + Express');
-  }
-  return out.length ? out : ['PHP'];
-}
-
-const MANDATORY_HIRING_RX = /\bhiring\b|#(?:hiring|techhiring|contracthiring|hiringnow|wearehiring|nowhiring)\b/i;
-const MANDATORY_TECH_RX =
-  /\b(?:php|laravel|core\s*php|php\s*[78](?:\.\d)?|node\.?js|nodejs|express(?:\.?js)?)\b|#(?:phpdeveloper|phpdevloper|laraveldeveloper|laraveldevloper|phpjobs|phplaravel|phplaraveldeveloper|phplaraveldevlopwer|nodejs|expressjs|nodedeveloper)\b/i;
-const JOB_SEEKER_RX =
-  /\b(?:i\s+am\s+(?:currently\s+)?(?:actively\s+)?(?:looking|searching|seeking)\s+for\s+(?:a\s+)?(?:job|opportunity|opportunities|role|position)|i['’]?m\s+(?:currently\s+)?(?:actively\s+)?(?:looking|searching|seeking)\s+for\s+(?:a\s+)?(?:job|opportunity|role)|i\s+have\s+\d+\+?\s*years?\s+of\s+experience|available\s+to\s+join\s+(?:within|immediately)|immediately\s+available\s+for|open\s+to\s+work|currently\s+unemployed|laid\s+off|lost\s+my\s+job|please\s+(?:help\s+me\s+find|refer\s+me)|if\s+(?:anyone|you)\s+(?:is|are)\s+hiring|seeking\s+(?:my\s+)?next\s+(?:opportunity|role))\b|#(?:opentowork|jobseeker|lookingforjob|openforwork|needajob)\b/i;
 
 function parseGeminiJsonReply(rawReply = '') {
   const cleaned = String(rawReply || '')
@@ -734,35 +834,13 @@ function parseGeminiJsonReply(rawReply = '') {
   try {
     return JSON.parse(cleaned);
   } catch {
-    const objMatch = cleaned.match(/\{[\s\S]*\}/);
+    const objMatch = cleaned.match(/(?:\[[\s\S]*\]|\{[\s\S]*\})/);
     if (!objMatch) throw new Error('Gemini returned invalid JSON');
     return JSON.parse(objMatch[0]);
   }
 }
 
-async function summarizeOneItemWithGemini(item, apiKey) {
-  const parts = [
-    {
-      text: `Extract structured job hiring info from BOTH the LinkedIn post text AND any attached flyer image.
-DEFAULT HIRING CHECKLIST (ALL 4 MUST PASS):
-1. "isEmployerHiring": true ONLY if a company, HR, or recruiter is hiring candidates. Set false if a developer/job-seeker is asking for a job (e.g. "I am looking for a job", "I have 4+ years experience", "#OpenToWork", "refer me").
-2. "isHiring": true ONLY if actively hiring (e.g. "We are hiring", "Hiring", "Vacancy", "Send CV"). Set false for tutorials, courses, or job-seeker posts.
-3. "matchesTargetTech": true ONLY if hiring for PHP, Laravel, or Node.js / Express.
-4. When all pass, ALWAYS include "Hiring" and the stack ("PHP" / "Laravel" / "Node.js") in "summary".
-Return ONLY valid JSON:
-{"isEmployerHiring":boolean,"isHiring":boolean,"matchesTargetTech":boolean,"title":string,"company":string,"location":string,"experience":string|null,"salary":string|null,"skills":string[],"emails":string[],"phones":string[],"summary":string,"extractedText":string}`,
-    },
-  ];
-  if (item.text) parts.push({ text: `Post Text:\n${item.text.slice(0, 2200)}` });
-  if (item.imageBase64) {
-    parts.push({
-      inlineData: {
-        mimeType: item.imageMimeType || 'image/jpeg',
-        data: item.imageBase64,
-      },
-    });
-  }
-
+async function callGemini(parts, apiKey, maxOutputTokens = 1600) {
   const res = await fetch(GEMINI_ENDPOINT, {
     method: 'POST',
     headers: {
@@ -773,7 +851,7 @@ Return ONLY valid JSON:
       contents: [{ parts }],
       generationConfig: {
         temperature: 0.1,
-        maxOutputTokens: 900,
+        maxOutputTokens,
         responseMimeType: 'application/json',
       },
     }),
@@ -785,297 +863,289 @@ Return ONLY valid JSON:
     err.status = res.status;
     throw err;
   }
-
   const json = await res.json();
   const rawReply = json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
   return parseGeminiJsonReply(rawReply);
 }
 
-async function runLocalGeminiQueue() {
-  if (summarizeRunning) return { alreadyRunning: true };
-  summarizeRunning = true;
+async function buildResumeProfileWithGemini(resumeText, apiKey) {
+  const prompt = `Extract a structured candidate profile from this resume text.
+Return ONLY valid JSON with these exact keys:
+{
+  "name": string,
+  "totalYearsExp": number,
+  "skills": string[],
+  "primaryStack": string[],
+  "secondaryStack": string[],
+  "roleTitles": string[] (3-5 concise job search titles like "PHP Developer", "Laravel Developer", "Full Stack Developer", "React Developer"),
+  "preferredCities": string[] (cities found in resume or ["Ahmedabad", "Surat", "Gandhinagar", "Vadodara"]),
+  "remoteOk": boolean,
+  "minSalary": string | null,
+  "avoidKeywords": string[] (e.g. ["intern", "internship", "trainee"])
+}`;
+
+  const parsed = await callGemini([{ text: prompt }, { text: `Resume:\n${resumeText.slice(0, 6000)}` }], apiKey, 700);
+  if (!parsed || typeof parsed !== 'object' || !parsed.name) {
+    throw new Error('Gemini could not extract a valid profile from resume text.');
+  }
+  await setStore({ profile: parsed });
+  return parsed;
+}
+
+const CARD_SCHEMA_DESC = `{
+  "id": string,
+  "isEmployerHiring": boolean (false if job-seeker/#OpenToWork or non-employer),
+  "isJobPost": boolean (false if tutorial/course/event/promo),
+  "title": string,
+  "company": string,
+  "location": string,
+  "workMode": "Remote"|"Hybrid"|"Onsite"|"Unspecified",
+  "experienceMin": number|null,
+  "experienceMax": number|null,
+  "requiredSkills": string[],
+  "niceToHaveSkills": string[],
+  "salary": string|null,
+  "emails": string[],
+  "phones": string[],
+  "applyLink": string|null,
+  "summary": string,
+  "matchScore": number (0-100 vs candidate profile),
+  "matchReasons": string[],
+  "missingSkills": string[]
+}`;
+
+async function summarizeImageItemWithGemini(item, apiKey, profile) {
+  const profileContext = buildProfilePromptContext(profile);
+  const parts = [
+    {
+      text: `Analyze this LinkedIn post text and attached flyer image against the candidate profile.
+${profileContext}
+Return ONLY valid JSON matching:
+${CARD_SCHEMA_DESC}`,
+    },
+    { text: `Item id: ${item.id}\nPost Text:\n${(item.text || '').slice(0, 2200)}` },
+  ];
+  if (item.imageBase64) {
+    parts.push({
+      inlineData: {
+        mimeType: item.imageMimeType || 'image/jpeg',
+        data: item.imageBase64,
+      },
+    });
+  }
+  return callGemini(parts, apiKey, 1000);
+}
+
+async function summarizeTextBatchWithGemini(items, apiKey, profile) {
+  const profileContext = buildProfilePromptContext(profile);
+  const payload = items.map((it) => ({
+    id: it.id,
+    author: it.author,
+    cityHint: it.cityHint,
+    text: (it.text || '').slice(0, 1800),
+  }));
+  const prompt = `Analyze each LinkedIn post below against the candidate profile.
+${profileContext}
+Return ONLY a valid JSON array of objects (one per input item, preserving exact "id") matching:
+${CARD_SCHEMA_DESC}`;
+
+  const res = await callGemini(
+    [{ text: prompt }, { text: `Posts JSON:\n${JSON.stringify(payload)}` }],
+    apiKey,
+    2400
+  );
+  return Array.isArray(res) ? res : [res];
+}
+
+function buildFinalCardFromGemini(item, parsed) {
+  const combined = `${parsed.title || ''} ${(parsed.requiredSkills || []).join(' ')} ${parsed.location || ''} ${parsed.summary || ''} ${item.text || ''}`;
+  const city =
+    item.cityHint ||
+    (combined.match(/\b(Ahmedabad|Surat|Gandhinagar|Vadodara|Gujarat|Remote)\b/i)?.[0] ||
+      (/#remotejobs/i.test(combined) ? 'Remote' : 'LinkedIn Post'));
+
+  const expMin = typeof parsed.experienceMin === 'number' ? parsed.experienceMin : null;
+  const expMax = typeof parsed.experienceMax === 'number' ? parsed.experienceMax : null;
+  const expDisplay =
+    expMin !== null ? `${expMin}${expMax !== null ? `–${expMax}` : '+'} yrs` : null;
+
+  const emails = Array.isArray(parsed.emails) ? parsed.emails : [];
+  const phones = Array.isArray(parsed.phones) ? parsed.phones : [];
+  const reqSkills = Array.isArray(parsed.requiredSkills) ? parsed.requiredSkills : [];
+  const niceSkills = Array.isArray(parsed.niceToHaveSkills) ? parsed.niceToHaveSkills : [];
+  const title = parsed.title || 'Job Opportunity';
+
+  return {
+    id: item.id,
+    dedupKey: item.dedupKey,
+    fingerprint: item.fingerprint || buildPostFingerprint(item.author, item.text, emails),
+    contentKeys: buildJobDedupeKeys({
+      author: item.author || parsed.company,
+      company: parsed.company || item.author,
+      title,
+      rawBody: `${parsed.summary || ''} ${item.text || ''}`,
+      emails,
+      city,
+      experienceMin: expMin,
+      experienceMax: expMax,
+    }),
+    title,
+    company: parsed.company || item.author || 'LinkedIn Hiring Post',
+    location: parsed.location || city,
+    city,
+    workMode: parsed.workMode || 'Unspecified',
+    experience: expDisplay,
+    experienceMin: expMin,
+    experienceMax: expMax,
+    salary: parsed.salary || null,
+    requiredSkills: reqSkills,
+    niceToHaveSkills: niceSkills,
+    skills: [...new Set([...reqSkills, ...niceSkills])],
+    targetStacks: inferStacks(combined),
+    hashtags: item.hashtags || [],
+    emails,
+    phones,
+    summary: parsed.summary || '',
+    extractedText: item.text || '',
+    excerpt: parsed.summary || '',
+    postUrl: item.postUrl,
+    hasDirectPostUrl: Boolean(item.hasDirectPostUrl && isDirectLinkedInPostUrl(item.postUrl)),
+    applyUrl:
+      parsed.applyLink ||
+      item.externalLinks?.[0] ||
+      item.postUrl ||
+      (emails[0] ? `mailto:${emails[0]}` : 'https://www.linkedin.com'),
+    postedAge: item.postedAge || '',
+    postedAt: item.postedAt || item.createdAt,
+    fetchedAt: item.fetchedAt || item.createdAt,
+    hasImage: item.hasImage,
+    source: item.hasImage ? 'LinkedIn Post (AI Image)' : 'LinkedIn Post (AI)',
+    sourceType: 'live',
+    status: 'new',
+    isHiring: true,
+    aiSummarized: true,
+    matchScore: Math.max(0, Math.min(100, Number(parsed.matchScore ?? 50))),
+    matchReasons: Array.isArray(parsed.matchReasons) ? parsed.matchReasons : [],
+    missingSkills: Array.isArray(parsed.missingSkills) ? parsed.missingSkills : [],
+  };
+}
+
+async function processQueueStep() {
+  if (queueStepRunning) return { alreadyRunning: true };
+  queueStepRunning = true;
 
   try {
-    const { geminiApiKey } = await getStore(['geminiApiKey']);
+    const { geminiApiKey = '', localQueue = [], profile = null } = await getStore([
+      'geminiApiKey',
+      'localQueue',
+      'profile',
+    ]);
     if (!geminiApiKey) {
       return { ok: false, error: 'Add your Gemini API key in Extension Settings first.' };
     }
 
-    for (let step = 0; step < 30; step += 1) {
-      const { localQueue = [], localCards = [] } = await getStore(['localQueue', 'localCards']);
-      const idx = localQueue.findIndex((q) => q.status === 'pending');
-      if (idx < 0) break;
-
-      const item = { ...localQueue[idx], status: 'processing', error: null };
-      localQueue[idx] = item;
-      const pendingLeft = localQueue.filter((q) => q.status === 'pending' || q.status === 'processing').length;
-      await setStore({
-        localQueue,
-        summarizeState: { running: true, message: `Summarizing (${pendingLeft} left): ${item.author || 'post'}...` },
-      });
-
-      try {
-        const parsed = await summarizeOneItemWithGemini(item, geminiApiKey);
-        const combined = `${parsed.title || ''} ${(parsed.skills || []).join(' ')} ${parsed.location || ''} ${parsed.summary || ''} ${parsed.extractedText || ''} ${item.text || ''}`;
-        const hasHiringKeyword = MANDATORY_HIRING_RX.test(combined);
-        const hasTargetTech = parsed.matchesTargetTech !== false && MANDATORY_TECH_RX.test(combined);
-        const isJobSeeker = parsed.isEmployerHiring === false || JOB_SEEKER_RX.test(combined);
-
-        if (isJobSeeker || parsed.isHiring === false || !hasHiringKeyword || !hasTargetTech) {
-          const reason = isJobSeeker
-            ? 'Skipped: job seeker / OpenToWork post (not hiring).'
-            : !hasHiringKeyword
-              ? 'Skipped: mandatory "Hiring" keyword not found.'
-              : 'Skipped: mandatory PHP / Laravel / Node.js keyword not found.';
-          const latest = await getStore(['localQueue', 'localCards']);
-          const q2 = (latest.localQueue || []).map((q) =>
-            q.id === item.id
-              ? {
-                  ...q,
-                  status: 'skipped',
-                  imageBase64: '',
-                  processedAt: new Date().toISOString(),
-                  error: reason,
-                }
-              : q
-          );
-          const cardsNext = (latest.localCards || []).filter((c) => c.id !== item.id);
-          await setStore({
-            localQueue: q2,
-            localCards: cardsNext,
-            summarizeState: { running: true, message: reason },
-          });
-          const morePending = q2.some((q) => q.status === 'pending');
-          if (!morePending) break;
-          await sleep(2500);
-          continue;
-        }
-
-        const rawSummary = parsed.summary || '';
-        const guaranteedSummary = MANDATORY_HIRING_RX.test(rawSummary)
-          ? rawSummary
-          : `Hiring: ${rawSummary || parsed.title || 'PHP / Laravel Developer'}`;
-
-        const city =
-          item.cityHint ||
-          (combined.match(/\b(Ahmedabad|Surat|Gandhinagar|Vadodara|Gujarat|Remote)\b/i)?.[0] ||
-            (/#remotejobs/i.test(combined) ? 'Remote' : 'LinkedIn Post'));
-
-        const card = {
-          id: item.id,
-          dedupKey: item.dedupKey,
-          fingerprint: item.fingerprint || buildPostFingerprint(item.author, parsed.extractedText || item.text, parsed.emails),
-          contentKeys: buildJobDedupeKeys({
-            author: item.author || parsed.company,
-            company: parsed.company || item.author,
-            rawBody: parsed.extractedText || item.text || parsed.summary || '',
-            emails: parsed.emails || [],
-            city,
-            stacks: inferStacks(combined),
-          }),
-          title: parsed.title || 'Hiring: PHP / Laravel Developer',
-          company: parsed.company || 'LinkedIn Hiring Post',
-          location: parsed.location || city,
-          city,
-          experience: parsed.experience || null,
-          salary: parsed.salary || null,
-          skills: Array.isArray(parsed.skills) ? parsed.skills : [],
-          targetStacks: inferStacks(combined),
-          hashtags: item.hashtags || [],
-          emails: Array.isArray(parsed.emails) ? parsed.emails : [],
-          phones: Array.isArray(parsed.phones) ? parsed.phones : [],
-          summary: guaranteedSummary,
-          extractedText: parsed.extractedText || item.text || '',
-          description: [
-            guaranteedSummary,
-            parsed.experience ? `Experience: ${parsed.experience}` : null,
-            parsed.emails?.length ? `Email: ${parsed.emails.join(', ')}` : null,
-            parsed.phones?.length ? `Phone: ${parsed.phones.join(', ')}` : null,
-            parsed.extractedText ? `\n--- Flyer / Post Text ---\n${parsed.extractedText}` : null,
-          ]
-            .filter(Boolean)
-            .join('\n'),
-          excerpt: guaranteedSummary,
-          postUrl: item.postUrl,
-          hasDirectPostUrl: Boolean(item.hasDirectPostUrl && isDirectLinkedInPostUrl(item.postUrl)),
-          applyUrl:
-            item.externalLinks?.[0] ||
-            item.postUrl ||
-            (parsed.emails?.[0] ? `mailto:${parsed.emails[0]}` : 'https://www.linkedin.com'),
-          postedAge: item.postedAge || '',
-          hasImage: item.hasImage,
-          source: item.hasImage ? 'LinkedIn Post (AI Image)' : 'LinkedIn Post (AI)',
-          sourceType: 'live',
-          fetchedAt: item.fetchedAt || item.createdAt,
-          postedAt: item.createdAt,
-          isHiring: parsed.isHiring !== false,
-          aiSummarized: true,
-        };
-
-        const latest = await getStore(['localQueue', 'localCards']);
-        const q2 = latest.localQueue || [];
-        const qIdx = q2.findIndex((q) => q.id === item.id);
-        if (qIdx >= 0) {
-          q2[qIdx] = {
-            ...q2[qIdx],
-            status: 'done',
-            imageBase64: '',
-            processedAt: new Date().toISOString(),
-            summaryTitle: card.title,
-          };
-        }
-        const cardsNext = [card, ...(latest.localCards || []).filter((c) => c.id !== card.id)];
-        await setStore({ localQueue: q2, localCards: cardsNext });
-
-        const morePending = q2.some((q) => q.status === 'pending');
-        if (!morePending) break;
-        await sleep(7500);
-      } catch (err) {
-        const latest = await getStore(['localQueue']);
-        const q2 = latest.localQueue || [];
-        const qIdx = q2.findIndex((q) => q.id === item.id);
-        if (qIdx >= 0) {
-          q2[qIdx] = {
-            ...q2[qIdx],
-            status: err.status === 429 ? 'pending' : 'failed',
-            error: err.message,
-          };
-          await setStore({ localQueue: q2 });
-        }
-        if (err.status === 429) {
-          await setStore({ summarizeState: { running: true, message: 'Gemini rate limit (429) — waiting 60s...' } });
-          await sleep(60000);
-          continue;
-        }
-        // Keep processing remaining queued items even if 1 item failed
-        if (q2.some((q) => q.status === 'pending')) {
-          await sleep(2500);
-          continue;
-        }
-        break;
-      }
+    const pending = localQueue.filter((q) => q.status === 'pending');
+    if (!pending.length) {
+      await setStore({ summarizeState: { running: false, message: 'Gemini queue complete.' } });
+      return { ok: true, done: true };
     }
-    await setStore({ summarizeState: { running: false, message: 'Gemini 1-by-1 summary complete.' } });
-    return { ok: true };
-  } finally {
-    summarizeRunning = false;
-  }
-}
 
-function scoreCardLocally(card, promptText = '') {
-  const hay = `${card.title || ''} ${card.company || ''} ${card.city || ''} ${card.experience || ''} ${(card.skills || []).join(' ')} ${(card.targetStacks || []).join(' ')} ${card.summary || ''} ${card.extractedText || ''}`.toLowerCase();
-  let score = 40;
-  if (/\blaravel\b/i.test(hay)) score += 20;
-  if (/\bphp\b/i.test(hay)) score += 15;
-  if (/\breact\b|\binertia\b/i.test(hay)) score += 10;
-  if (/\bopenai\b|\bai\b|\bllm\b/i.test(hay)) score += 8;
-  if (/\b(?:2|3|4)\s*[-–to]*\s*(?:3|4|5)?\s*\+?\s*yrs?\b|\b[123]\s*[-–]\s*[345]\s*years?\b/i.test(hay)) score += 12;
-  if (/\b(5|6|7|8|10)\+?\s*years?\b/i.test(hay) && !/\b[123]\s*[-–]\s*[34]\b/i.test(hay)) score -= 22;
-  if (/\bhiring\b/i.test(hay)) score += 5;
+    // Batch up to 5 text-only items OR 1 image item
+    const firstImage = pending.find((q) => Boolean(q.imageBase64));
+    const batch = firstImage
+      ? [firstImage]
+      : pending.filter((q) => !q.imageBase64).slice(0, 5);
+    const batchIds = new Set(batch.map((b) => b.id));
 
-  const queryTerms = promptText
-    .toLowerCase()
-    .split(/\s+/)
-    .filter((w) => w.length > 2 && !/^(find|jobs|for|with|and|the|best|top)$/i.test(w));
-  let matchedTerms = 0;
-  for (const t of queryTerms) {
-    if (hay.includes(t)) matchedTerms += 1;
-  }
-  score += Math.min(20, matchedTerms * 5);
-
-  const bounded = Math.max(10, Math.min(99, score));
-  const reasons = [
-    /\blaravel\b/i.test(hay) ? 'Laravel' : /\bphp\b/i.test(hay) ? 'PHP' : null,
-    card.experience || null,
-    card.city && card.city !== 'LinkedIn Post' ? card.city : null,
-  ].filter(Boolean);
-  return { id: card.id, score: bounded, reason: reasons.join(' · ') || 'Matches PHP/Laravel profile' };
-}
-
-async function aiFilterLocalCards({ prompt = '', limit = 4, cardIds = null } = {}) {
-  const { localCards = [], geminiApiKey = '' } = await getStore(['localCards', 'geminiApiKey']);
-  const pool = Array.isArray(cardIds) && cardIds.length
-    ? localCards.filter((c) => cardIds.includes(c.id))
-    : localCards;
-
-  if (!pool.length) {
-    return { ok: false, error: 'No local cards available to filter yet.' };
-  }
-
-  const targetCount = Math.max(2, Math.min(4, Number(limit) || 4));
-  const candidates = pool.slice(0, 35).map((c) => ({
-    id: c.id,
-    title: c.title,
-    company: c.company,
-    city: c.city,
-    experience: c.experience || 'Unspecified',
-    stacks: c.targetStacks || [],
-    summary: (c.summary || c.extractedText || '').slice(0, 260),
-  }));
-
-  if (!geminiApiKey) {
-    const picks = candidates
-      .map((c) => scoreCardLocally(c, prompt))
-      .sort((a, b) => b.score - a.score)
-      .slice(0, Math.min(targetCount, candidates.length));
-    return { ok: true, mode: 'local-rank', picks };
-  }
-
-  const filterPrompt = (prompt || '').trim() || 'Best PHP/Laravel/React/AI roles for 2-4 years experience in Gujarat or Remote';
-  const systemText = `You are filtering LinkedIn job cards for Neel Bhalodiya (2.5 yrs PHP, Laravel, React.js, Inertia.js, MySQL, PostgreSQL, Stripe, OpenAI API; target Ahmedabad, Surat, Gandhinagar, Vadodara, Remote/Contract).
-Filter request: "${filterPrompt}"
-Select STRICTLY 2 to ${targetCount} BEST matching hiring jobs (or fewer only if fewer candidates exist). Prefer active Hiring posts matching PHP/Laravel and 2-4 years experience.
-Return ONLY valid JSON:
-{"picks":[{"id":string,"score":number,"reason":string}]}`;
-
-  try {
-    const res = await fetch(GEMINI_ENDPOINT, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-goog-api-key': geminiApiKey,
+    const markedQueue = localQueue.map((q) =>
+      batchIds.has(q.id) ? { ...q, status: 'processing', error: null } : q
+    );
+    await setStore({
+      localQueue: markedQueue,
+      summarizeState: {
+        running: true,
+        message: `AI summarizing ${batch.length} post(s) (${pending.length} left)...`,
       },
-      body: JSON.stringify({
-        contents: [
-          {
-            parts: [
-              { text: systemText },
-              { text: `Candidates JSON:\n${JSON.stringify(candidates)}` },
-            ],
-          },
-        ],
-        generationConfig: {
-          temperature: 0.1,
-          maxOutputTokens: 450,
-          responseMimeType: 'application/json',
-        },
-      }),
     });
 
-    if (!res.ok) {
-      throw new Error(`Gemini HTTP ${res.status}`);
+    try {
+      const results = firstImage
+        ? [await summarizeImageItemWithGemini(firstImage, geminiApiKey, profile)]
+        : await summarizeTextBatchWithGemini(batch, geminiApiKey, profile);
+
+      const byId = new Map(results.filter(Boolean).map((r) => [r.id, r]));
+      const latest = await getStore(['localQueue', 'localCards']);
+      let nextCards = [...(latest.localCards || [])];
+      const nextQueue = (latest.localQueue || []).map((q) => {
+        if (!batchIds.has(q.id)) return q;
+        const parsed = byId.get(q.id) || (batch.length === 1 ? results[0] : null);
+        if (!parsed) {
+          return { ...q, status: 'failed', imageBase64: '', error: 'Missing item in Gemini batch response' };
+        }
+        // Trust Gemini's structured result directly (no second regex override!)
+        if (parsed.isEmployerHiring === false || parsed.isJobPost === false) {
+          nextCards = nextCards.filter((c) => c.id !== q.id);
+          return {
+            ...q,
+            status: 'skipped',
+            imageBase64: '',
+            processedAt: new Date().toISOString(),
+            error: 'Skipped by Gemini (not an employer job opening).',
+          };
+        }
+
+        const card = buildFinalCardFromGemini(q, parsed);
+        nextCards = [card, ...nextCards.filter((c) => c.id !== card.id)];
+        return {
+          ...q,
+          status: 'done',
+          imageBase64: '',
+          processedAt: new Date().toISOString(),
+          summaryTitle: card.title,
+        };
+      });
+
+      const morePending = nextQueue.some((q) => q.status === 'pending');
+      await setStore({
+        localQueue: nextQueue,
+        localCards: nextCards,
+        summarizeState: {
+          running: morePending,
+          message: morePending
+            ? `Summarized ${batch.length} post(s); resuming remaining...`
+            : 'Gemini queue complete.',
+        },
+      });
+
+      if (morePending) {
+        chrome.alarms.create(QUEUE_ALARM_NAME, { delayInMinutes: 0.12 });
+      }
+      return { ok: true, processed: batch.length, morePending };
+    } catch (err) {
+      const latest = await getStore(['localQueue']);
+      const isRateLimit = err.status === 429;
+      const nextQueue = (latest.localQueue || []).map((q) =>
+        batchIds.has(q.id)
+          ? { ...q, status: isRateLimit ? 'pending' : 'failed', imageBase64: isRateLimit ? q.imageBase64 : '', error: err.message }
+          : q
+      );
+      const morePending = nextQueue.some((q) => q.status === 'pending');
+      await setStore({
+        localQueue: nextQueue,
+        summarizeState: {
+          running: morePending,
+          message: isRateLimit
+            ? 'Gemini 429 rate limit — alarm retrying in 60s...'
+            : `Error: ${err.message}`,
+        },
+      });
+      if (morePending) {
+        chrome.alarms.create(QUEUE_ALARM_NAME, { delayInMinutes: isRateLimit ? 1.0 : 0.1 });
+      }
+      return { ok: false, error: err.message };
     }
-
-    const json = await res.json();
-    const rawReply = json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    const cleaned = rawReply.replace(/^```json\s*|^```\s*|```\s*$/gi, '').trim();
-    const parsed = JSON.parse(cleaned);
-    const validIds = new Set(pool.map((c) => c.id));
-    const picks = (Array.isArray(parsed.picks) ? parsed.picks : [])
-      .filter((p) => p?.id && validIds.has(p.id))
-      .slice(0, targetCount);
-
-    if (!picks.length) {
-      throw new Error('No picks returned by Gemini');
-    }
-
-    return { ok: true, mode: 'gemini', picks };
-  } catch (err) {
-    const picks = candidates
-      .map((c) => scoreCardLocally(c, prompt))
-      .sort((a, b) => b.score - a.score)
-      .slice(0, Math.min(targetCount, candidates.length));
-    return { ok: true, mode: 'local-fallback', warning: err.message, picks };
+  } finally {
+    queueStepRunning = false;
   }
 }
 
@@ -1084,6 +1154,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     clearScanDataOnly()
       .then(() => sendResponse({ ok: true }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+  if (msg?.type === 'BUILD_RESUME_PROFILE') {
+    (async () => {
+      const { geminiApiKey = '' } = await getStore(['geminiApiKey']);
+      if (!geminiApiKey) return { ok: false, error: 'Save your Gemini API key first.' };
+      const profile = await buildResumeProfileWithGemini(msg.resumeText || '', geminiApiKey);
+      return { ok: true, profile };
+    })()
+      .then((r) => sendResponse(r))
+      .catch((e) => sendResponse({ ok: false, error: e.message }));
     return true;
   }
   if (msg?.type === 'SCAN_CARD_PROGRESS') {
@@ -1101,7 +1182,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return false;
   }
   if (msg?.type === 'START_CITY_SCAN') {
-    runCityScan({ cityIds: msg.cityIds, scrollSteps: msg.scrollSteps || 4 })
+    runCityScan({ cityIds: msg.cityIds || null, scrollSteps: msg.scrollSteps || 3 })
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
@@ -1117,6 +1198,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (!tab?.id || !tab.url?.includes('linkedin.com')) {
         return { ok: false, error: 'Open a LinkedIn page first.' };
       }
+      const { profile = null } = await getStore(['profile']);
       await setStore({
         scanState: {
           running: true,
@@ -1131,8 +1213,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const res = await chrome.tabs.sendMessage(tab.id, {
         type: 'SCAN_LINKEDIN_POSTS',
         scrollSteps: 4,
-        maxResults: 10,
+        maxResults: 15,
         cityHint: '',
+        profile,
       });
       if (!res?.ok) {
         await setStore({
@@ -1140,9 +1223,27 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         });
         return { ok: false, error: res?.error || 'Scan failed' };
       }
+
+      const agg = {
+        totalChecked: 0,
+        matched: 0,
+        noContainers: 0,
+        jobSeeker: 0,
+        noTech: 0,
+        noHiringSignal: 0,
+        duplicate: 0,
+        noImageOrText: 0,
+        avoidKeyword: 0,
+      };
       const resolvedPosts = await resolveMissingPostUrlsInMainWorld(tab.id, res.posts || []);
       const saved = await savePostsLocally(resolvedPosts, '');
-      const checked = res.totalChecked || resolvedPosts.length;
+      mergeStats(agg, res.stats, saved.duplicate);
+
+      const message =
+        agg.totalChecked === 0 && res.layoutChanged
+          ? 'LinkedIn layout may have changed — 0 post containers found.'
+          : formatDiagnosticsSummary(agg, saved.added);
+
       await setStore({
         scanState: {
           running: false,
@@ -1150,14 +1251,22 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           step: 1,
           totalSteps: 1,
           totalAdded: saved.added,
-          message: `Checked ${checked} result(s): ${resolvedPosts.length} PHP/Laravel match(es), ${saved.added} new card(s) saved.`,
+          layoutChanged: Boolean(res.layoutChanged && agg.totalChecked === 0),
+          message,
         },
       });
+
+      const { geminiApiKey = '' } = await getStore(['geminiApiKey']);
+      if (geminiApiKey && saved.added > 0) {
+        chrome.alarms.create(QUEUE_ALARM_NAME, { delayInMinutes: 0.05 });
+      }
       return {
         ok: true,
         found: resolvedPosts.length,
-        checked,
+        checked: agg.totalChecked,
         added: saved.added,
+        layoutChanged: Boolean(res.layoutChanged),
+        message,
       };
     })()
       .then((r) => sendResponse(r))
@@ -1165,17 +1274,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   if (msg?.type === 'START_LOCAL_SUMMARIZE') {
-    runLocalGeminiQueue()
-      .then((r) => sendResponse(r))
-      .catch((e) => sendResponse({ ok: false, error: e.message }));
-    return true;
-  }
-  if (msg?.type === 'AI_FILTER_LOCAL_CARDS') {
-    aiFilterLocalCards({
-      prompt: msg.prompt || '',
-      limit: msg.limit || 4,
-      cardIds: msg.cardIds || null,
-    })
+    processQueueStep()
       .then((r) => sendResponse(r))
       .catch((e) => sendResponse({ ok: false, error: e.message }));
     return true;

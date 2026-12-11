@@ -174,7 +174,17 @@
       <button class="pill-btn city-pill" data-city="Vadodara">Vadodara</button>
       <button class="pill-btn city-pill" data-city="Gujarat">Gujarat</button>
       <button class="pill-btn city-pill" data-city="Remote">Remote</button>
-      <button id="expFilterBtn" class="pill-btn" title="Filter 2 to 4 years experience">2–4 yrs Exp</button>
+      <select id="expFilterSelect" style="padding: 6px 10px; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 12px; font-weight: 600;">
+        <option value="all">All Exp</option>
+        <option value="2to4_inc">2–4 yrs (+ Unspecified)</option>
+        <option value="2to4_strict">2–4 yrs (Strict)</option>
+        <option value="unspecified">Unspecified Exp Only</option>
+      </select>
+      <select id="sortSelect" style="padding: 6px 10px; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 12px; font-weight: 600;">
+        <option value="match" selected>Sort: Match Score</option>
+        <option value="fetched">Sort: Latest Fetched</option>
+        <option value="posted">Sort: Latest Posted</option>
+      </select>
       <button id="toggleAppliedBtn" class="pill-btn active" title="Hide jobs you already marked Applied">
         Hide Applied: ON
       </button>
@@ -198,6 +208,6 @@
     </div>
 
     <div class="grid" id="cardsGrid"></div>
-    <script src="dashboard.js"></script>
+    <script type="module" src="dashboard.js"></script>
   </body>
 </html>

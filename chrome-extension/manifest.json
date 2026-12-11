@@ -1,14 +1,22 @@
 {
   "manifest_version": 3,
-  "name": "LinkedIn PHP & Laravel Post Radar",
-  "version": "2.1.0",
-  "description": "Local LinkedIn hashtag scanner (Ahmedabad, Surat, Gandhinagar, Vadodara, Remote) for PHP, Laravel, and Node.js/Express with 1-by-1 Gemini summary.",
+  "name": "LinkedIn Resume Job Radar",
+  "version": "2.2.0",
+  "description": "Resume-driven LinkedIn hashtag scanner with Gemini profile matching, batch summarization, and local job cards.",
   "permissions": [
     "activeTab",
+    "alarms",
+    "notifications",
     "scripting",
     "storage",
     "tabs",
     "unlimitedStorage"
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["shared.js"],
+      "matches": ["https://www.linkedin.com/*"]
+    }
   ],
   "host_permissions": [
     "https://www.linkedin.com/*",
