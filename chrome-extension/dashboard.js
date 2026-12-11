@@ -7,6 +7,7 @@ import {
   buildMailtoUrl,
   buildProfilePromptContext,
   cardMatchesExpRange,
+  matchesCardStatusFilter,
   scoreCardLocally,
 } from './shared.js';
 
@@ -176,15 +177,7 @@ async function render() {
     if (isJobSeekerCard(c)) return false;
     const applied = isCardApplied(c, appliedSet);
     const skipped = isCardSkipped(c, skippedSet);
-    if (statusFilter === 'active') {
-      if (hideApplied && (applied || skipped)) return false;
-    } else if (statusFilter === 'follow-up') {
-      if (c.status !== 'follow-up') return false;
-    } else if (statusFilter === 'applied') {
-      if (!applied) return false;
-    } else if (statusFilter === 'skipped') {
-      if (!skipped) return false;
-    }
+    if (!matchesCardStatusFilter(c, statusFilter, hideApplied, applied, skipped)) return false;
     if (onlyLast24h && getCardTimestampMs(c) < cutoff24hMs) return false;
     if (aiPicksMap && !aiPicksMap.has(c.id)) return false;
     if (activeCity !== 'All' && c.city !== activeCity) return false;
@@ -337,10 +330,13 @@ async function render() {
         </div>
         <div style="display:flex;flex-direction:column;gap:8px;margin-top:12px;padding-top:10px;border-top:1px solid #f1f5f9">
           <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-            <a class="link-btn" style="background:#2563eb" href="${escapeHtml(gmailHref)}" target="_blank" rel="noreferrer">✉ Apply by Email</a>
-            <a class="pill-btn" style="text-decoration:none;padding:5px 8px" href="${escapeHtml(mailtoHref)}" title="Fallback mailto draft">mailto</a>
+            ${
+              emails.length > 0
+                ? `<a class="link-btn" style="background:#2563eb" href="${escapeHtml(gmailHref)}" target="_blank" rel="noreferrer">✉ Apply by Email</a>
+                   <a class="pill-btn" style="text-decoration:none;padding:5px 8px" href="${escapeHtml(mailtoHref)}" title="Fallback mailto draft">mailto</a>`
+                : `<button class="pill-btn copy-dm-btn" data-id="${escapeHtml(c.id)}" style="padding:5px 9px">📋 Copy DM</button>`
+            }
             ${externalApplyUrl ? `<a class="link-btn" style="background:#7c3aed" href="${escapeHtml(externalApplyUrl)}" target="_blank" rel="noreferrer">Apply Link ↗</a>` : ''}
-            <button class="pill-btn copy-dm-btn" data-id="${escapeHtml(c.id)}" style="padding:5px 9px">📋 Copy DM</button>
             <button class="pill-btn improve-ai-btn" data-id="${escapeHtml(c.id)}" style="padding:5px 9px;color:#059669;border-color:#a7f3d0">${aiDraft ? '✓ AI Draft Ready' : '✨ Improve with AI'}</button>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;justify-content:space-between">

@@ -9,6 +9,7 @@ const scanAllBtn = document.getElementById('scanAllBtn');
 const deepScanBtn = document.getElementById('deepScanBtn');
 const autoScanToggle = document.getElementById('autoScanToggle');
 const autoScanInterval = document.getElementById('autoScanInterval');
+const autoScanMaxPerDay = document.getElementById('autoScanMaxPerDay');
 const scanCurrentBtn = document.getElementById('scanCurrentBtn');
 const scanStatus = document.getElementById('scanStatus');
 const dailyUsagePill = document.getElementById('dailyUsagePill');
@@ -91,6 +92,9 @@ async function refreshStats() {
   autoScanToggle.checked = Boolean(autoScanConfig?.enabled);
   if (document.activeElement !== autoScanInterval && autoScanConfig?.intervalMinutes) {
     autoScanInterval.value = String(autoScanConfig.intervalMinutes);
+  }
+  if (document.activeElement !== autoScanMaxPerDay && autoScanConfig?.maxScansPerDay) {
+    autoScanMaxPerDay.value = String(autoScanConfig.maxScansPerDay);
   }
 
   if (!buildProfileBtn.disabled && Date.now() >= profileStatusHoldUntil) {
@@ -243,16 +247,18 @@ scanAllBtn.addEventListener('click', () => runScan(datePostedSelect.value || 'pa
 deepScanBtn.addEventListener('click', () => runScan('past-week'));
 
 function updateAutoScanSchedule() {
+  const maxScansPerDay = Math.max(1, Math.min(20, Number(autoScanMaxPerDay.value) || 4));
   chrome.runtime.sendMessage(
     {
       type: 'UPDATE_AUTO_SCAN_ALARM',
       enabled: autoScanToggle.checked,
       intervalMinutes: Number(autoScanInterval.value) || 480,
+      maxScansPerDay,
     },
     (res) => {
       if (res?.ok) {
         scanStatus.textContent = autoScanToggle.checked
-          ? `Scheduled auto-scan enabled (${autoScanInterval.options[autoScanInterval.selectedIndex]?.text}).`
+          ? `Auto-scan enabled (${autoScanInterval.options[autoScanInterval.selectedIndex]?.text}, max ${maxScansPerDay}/day).`
           : 'Scheduled auto-scan turned off.';
         scanStatus.className = 'status ok';
       }
@@ -261,6 +267,7 @@ function updateAutoScanSchedule() {
 }
 autoScanToggle.addEventListener('change', updateAutoScanSchedule);
 autoScanInterval.addEventListener('change', updateAutoScanSchedule);
+autoScanMaxPerDay.addEventListener('change', updateAutoScanSchedule);
 
 for (const btn of document.querySelectorAll('.city-btn')) {
   btn.addEventListener('click', () => {

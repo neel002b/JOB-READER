@@ -11,10 +11,12 @@ import {
   buildLinkedInDmTemplate,
   buildMailtoUrl,
   buildSearchTasksFromProfile,
+  canRunScheduledAutoScan,
   cardMatchesExpRange,
   computePostedAtFromAge,
   evaluatePostMatch,
   extractContactInfo,
+  matchesCardStatusFilter,
   parseExperienceRange,
   resetStuckProcessingItems,
 } from '../chrome-extension/shared.js';
@@ -259,4 +261,42 @@ test('avoidKeywords only checks first line/title and ignores python, java, .net'
   const rejected = evaluatePostMatch(titleIntern, false, profile);
   assert.equal(rejected.matched, false);
   assert.equal(rejected.reasonKey, 'avoidKeyword');
+});
+
+test('matchesCardStatusFilter handles active, follow-up, applied, and skipped states', () => {
+  const newCard = { id: '1', status: 'new' };
+  const followCard = { id: '2', status: 'follow-up', followUpDate: '2026-12-15' };
+  const appliedCard = { id: '3', status: 'applied' };
+  const skippedCard = { id: '4', status: 'skipped' };
+
+  assert.equal(matchesCardStatusFilter(newCard, 'active', true, false, false), true);
+  assert.equal(matchesCardStatusFilter(followCard, 'active', true, false, false), true);
+  assert.equal(matchesCardStatusFilter(appliedCard, 'active', true, true, false), false);
+  assert.equal(matchesCardStatusFilter(skippedCard, 'active', true, false, true), false);
+  assert.equal(matchesCardStatusFilter(appliedCard, 'active', false, true, false), true);
+
+  assert.equal(matchesCardStatusFilter(followCard, 'follow-up', true, false, false), true);
+  assert.equal(matchesCardStatusFilter(newCard, 'follow-up', true, false, false), false);
+  assert.equal(matchesCardStatusFilter(appliedCard, 'applied', true, true, false), true);
+  assert.equal(matchesCardStatusFilter(skippedCard, 'skipped', true, false, true), true);
+});
+
+test('canRunScheduledAutoScan enforces maxScansPerDay per calendar day', () => {
+  const cfg = { enabled: true, intervalMinutes: 480, maxScansPerDay: 3 };
+  assert.deepEqual(canRunScheduledAutoScan(cfg, { date: '2026-12-12', count: 2 }, '2026-12-12'), {
+    allowed: true,
+    used: 2,
+    max: 3,
+  });
+  assert.deepEqual(canRunScheduledAutoScan(cfg, { date: '2026-12-12', count: 3 }, '2026-12-12'), {
+    allowed: false,
+    used: 3,
+    max: 3,
+  });
+  // Resets on new day
+  assert.deepEqual(canRunScheduledAutoScan(cfg, { date: '2026-12-11', count: 3 }, '2026-12-12'), {
+    allowed: true,
+    used: 0,
+    max: 3,
+  });
 });

@@ -549,3 +549,18 @@ export function buildLinkedInDmTemplate(card = {}, profile = {}) {
     ', '
   )} and would love to be considered. Happy to share my resume! — ${name}`;
 }
+
+export function matchesCardStatusFilter(card, statusFilter = 'active', hideApplied = true, isApplied = false, isSkipped = false) {
+  if (statusFilter === 'follow-up') return card?.status === 'follow-up';
+  if (statusFilter === 'applied') return Boolean(isApplied);
+  if (statusFilter === 'skipped') return Boolean(isSkipped);
+  if (hideApplied && (isApplied || isSkipped)) return false;
+  return true;
+}
+
+export function canRunScheduledAutoScan(autoScanConfig = {}, autoScanUsage = {}, todayStr = '') {
+  if (!autoScanConfig?.enabled) return { allowed: false, used: 0, max: 4 };
+  const max = Math.max(1, Math.min(20, Number(autoScanConfig.maxScansPerDay) || 4));
+  const used = autoScanUsage?.date === todayStr ? Number(autoScanUsage.count) || 0 : 0;
+  return { allowed: used < max, used, max };
+}

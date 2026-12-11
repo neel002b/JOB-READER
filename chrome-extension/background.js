@@ -4,6 +4,7 @@ import {
   buildPostFingerprint,
   buildProfilePromptContext,
   buildSearchTasksFromProfile,
+  canRunScheduledAutoScan,
   computePostedAtFromAge,
   extractContactInfo,
   hasJobDetailsInText,
@@ -130,7 +131,25 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm?.name === QUEUE_ALARM_NAME) {
     processQueueStep().catch(() => {});
   } else if (alarm?.name === AUTO_SCAN_ALARM_NAME) {
-    runCityScan({ datePosted: 'past-24h', scrollSteps: 3 }).catch(() => {});
+    (async () => {
+      const today = new Date().toISOString().slice(0, 10);
+      const {
+        autoScanConfig = { enabled: false, intervalMinutes: 480, maxScansPerDay: 4 },
+        autoScanUsage = { date: today, count: 0 },
+      } = await getStore(['autoScanConfig', 'autoScanUsage']);
+      const check = canRunScheduledAutoScan(autoScanConfig, autoScanUsage, today);
+      if (!check.allowed) {
+        await setStore({
+          scanState: {
+            running: false,
+            message: `Auto-scan limit reached (${check.used}/${check.max} scans today).`,
+          },
+        });
+        return;
+      }
+      await setStore({ autoScanUsage: { date: today, count: check.used + 1 } });
+      await runCityScan({ datePosted: 'past-24h', scrollSteps: 3 });
+    })().catch(() => {});
   }
 });
 
@@ -1313,6 +1332,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const config = {
         enabled: Boolean(msg.enabled),
         intervalMinutes: Math.max(180, Math.min(720, Number(msg.intervalMinutes) || 480)),
+        maxScansPerDay: Math.max(1, Math.min(20, Number(msg.maxScansPerDay) || 4)),
       };
       await setStore({ autoScanConfig: config });
       await syncAutoScanAlarm();
